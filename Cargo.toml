@@ -1,0 +1,30 @@
+[package]
+name = "abyss"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust + AMD ROCm/HIP (gfx1151) inference engine for Qwen3.8-27B, Qwen3.8-Flash-Next (177B MoE), and Inkling-2-Mini (Looped Transformer) with DFlash2 and TurboQuant4"
+license = "Apache-2.0"
+repository = "https://github.com/uncrayon/zs-abyss-engine"
+homepage = "https://uncrayon.github.io/zs-abyss-engine/"
+readme = "README.md"
+keywords = ["llm", "inference", "rocm", "hip", "moe"]
+categories = ["science", "command-line-utilities"]
+
+[lib]
+name = "abyss"
+path = "src/lib.rs"
+
+[[bin]]
+name = "abyss"
+path = "src/bin/abyss.rs"
+
+[features]
+default = []
+rocm = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

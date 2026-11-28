@@ -1,0 +1,118 @@
+site_name: zs-abyss-engine
+site_description: Zero-external-crate Rust + custom AMD gfx1151 ROCm/HIP inference engine for Qwen3.8-27B, Qwen3.8-Flash-Next 177B, and Inkling-2-Mini 26B Looped MoE.
+site_url: https://uncrayon.github.io/zs-abyss-engine/
+repo_name: uncrayon/zs-abyss-engine
+repo_url: https://github.com/uncrayon/zs-abyss-engine
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+  icon:
+    repo: fontawesome/brands/github
+    logo: material/chip
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.instant.prefetch
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.betterem
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/uncrayon/zs-abyss-engine
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quickstart: getting-started/quickstart.md
+      - CLI & Environment Knobs: getting-started/cli-and-env.md
+  - Architecture:
+      - System Overview: architecture/overview.md
+      - Qwen3.8-27B (v2 Dense): architecture/qwen38-27b.md
+      - Qwen3.8-Flash-Next (177B MoE): architecture/qwen38-flash-next.md
+      - Inkling-2-Mini (Looped MoE): architecture/inkling-2-mini.md
+  - GPU Kernels:
+      - AMD gfx1151 HIP Guide: kernels/gfx1151-guide.md
+      - MoE & Looped Kernels: kernels/moe-and-looped.md
+      - TurboQuant4 (1M KV): kernels/turboquant4.md
+      - GPU DFlash2 Speculation: kernels/dflash2.md
+  - Quantization:
+      - Formats & abyss_pack: quantization/formats.md
+  - Benchmarks:
+      - Certified Performance: benchmarks/overview.md
+      - Reproducing Benchmarks: benchmarks/reproducing.md
+      - Full Engineering Reports:
+          - Qwen3.8-27B (v2) Report: reports/QWEN38_27B_RUST_ENGINE_REPORT.md
+          - Qwen3.8-Flash-Next (177B) Report: reports/QWEN38_FLASH_NEXT_ENGINE_REPORT.md
+          - Inkling-2-Mini (Looped) Report: reports/INKLING_2_MINI_ENGINE_REPORT.md

@@ -1,0 +1,68 @@
+/* Custom styling for zs-abyss-engine MkDocs Material site */
+
+:root {
+  --abyss-accent-glow: rgba(0, 188, 212, 0.14);
+  --abyss-border-subtle: rgba(120, 134, 203, 0.24);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #0e1118;
+  --md-default-bg-color--light: #141926;
+  --md-code-bg-color: #151b28;
+}
+
+.abyss-hero {
+  padding: 1.5rem 1.75rem;
+  margin-bottom: 1.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--abyss-border-subtle);
+  background: linear-gradient(135deg, rgba(63, 81, 181, 0.14), rgba(0, 188, 212, 0.08));
+}
+
+.abyss-hero h1 {
+  margin-top: 0;
+  margin-bottom: 0.5rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.abyss-hero p {
+  font-size: 1.05rem;
+  margin-bottom: 1rem;
+}
+
+.abyss-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.9rem;
+  margin: 1.25rem 0 1.75rem;
+}
+
+.abyss-card {
+  padding: 1rem 1.15rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--abyss-border-subtle);
+  background: var(--md-default-bg-color--light);
+}
+
+.abyss-card strong {
+  display: block;
+  font-size: 1.15rem;
+  margin-bottom: 0.25rem;
+  color: var(--md-accent-fg-color);
+}
+
+/* Crisp compact tables for wide benchmark matrices */
+.md-typeset table:not([class]) {
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.md-typeset table:not([class]) th {
+  white-space: nowrap;
+}
+
+.md-typeset .mermaid {
+  text-align: center;
+  margin: 1.25rem 0;
+}
