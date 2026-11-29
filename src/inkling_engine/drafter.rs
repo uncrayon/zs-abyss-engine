@@ -481,6 +481,7 @@ impl InklingDraftWeights {
 #[derive(Clone)]
 pub struct InklingDFlash2SwaSnapshot {
     pub inject_pos: i32,
+    pub ring_write_pos: i32,
     pub valid_len: usize,
     pub swa_k: Vec<Vec<u8>>,
     pub swa_v: Vec<Vec<u8>>,
@@ -806,6 +807,9 @@ pub fn build_greedy_linear_chain(
 /// GPU-resident executor for the 5-layer `Inkling-2-Mini-DFlash2` speculative drafter.
 pub struct InklingDFlash2Executor {
     pub inject_pos: i32,
+    /// Next logical write index into the 2048-slot SWA ring (`0..`; decoupled from `inject_pos`
+    /// when resuming from a Radix prefix hit so `swa_k[0..valid_len]` has zero empty slots!).
+    pub ring_write_pos: i32,
     /// Number of contiguous recent positions populated in `swa_k`/`swa_v` (`0..=DRAFT_SWA_WINDOW`).
     /// Reset to `0` by `skip_evicted_prefix`; checkpoint SWA snapshots require `is_swa_complete()`.
     pub valid_len: usize,
@@ -931,6 +935,7 @@ impl InklingDFlash2Executor {
 
             let exec = Self {
                 inject_pos: 0,
+                ring_write_pos: 0,
                 valid_len: 0,
                 kv_is_f16,
                 mask_token_id: mask_id,
@@ -993,6 +998,7 @@ impl InklingDFlash2Executor {
             self.swa_v[il].zero_async(stream)?;
         }
         self.inject_pos = 0;
+        self.ring_write_pos = 0;
         self.valid_len = 0;
         Ok(())
     }
@@ -1003,6 +1009,7 @@ impl InklingDFlash2Executor {
     pub fn skip_evicted_prefix(&mut self, n_tokens: usize) {
         if n_tokens > 0 {
             self.inject_pos += n_tokens as i32;
+            self.ring_write_pos = 0;
             self.valid_len = 0;
         }
     }
@@ -1028,6 +1035,7 @@ impl InklingDFlash2Executor {
         stream.sync()?;
         Ok(InklingDFlash2SwaSnapshot {
             inject_pos: self.inject_pos,
+            ring_write_pos: self.ring_write_pos,
             valid_len: self.valid_len,
             swa_k,
             swa_v,
@@ -1047,6 +1055,7 @@ impl InklingDFlash2Executor {
             self.swa_v[il].copy_from_host_async(&snap.swa_v[il], stream)?;
         }
         self.inject_pos = snap.inject_pos;
+        self.ring_write_pos = snap.ring_write_pos;
         self.valid_len = snap.valid_len;
         stream.sync()?;
         Ok(())
@@ -1079,6 +1088,7 @@ impl InklingDFlash2Executor {
                 let chunk = (n_tokens - offset).min(MAX_INJECT_CHUNK);
                 let c_i32 = chunk as i32;
                 let base_pos = self.inject_pos;
+                let ring_pos = self.ring_write_pos;
                 let feat_chunk_ptr = unsafe { d_features.add(offset * DRAFT_FC_IN_DIM) };
 
                 // 1. fc projection: [c, 9216] -> [c, 2304]
@@ -1191,7 +1201,7 @@ impl InklingDFlash2Executor {
                                 self.kv_is_f16,
                                 c_i32,
                                 base_pos,
-                                base_pos,
+                                ring_pos,
                                 DRAFT_SWA_WINDOW as i32,
                                 self.rope_theta,
                                 eps,
@@ -1203,6 +1213,7 @@ impl InklingDFlash2Executor {
                 }
 
                 self.inject_pos += c_i32;
+                self.ring_write_pos += c_i32;
                 self.valid_len = (self.valid_len + chunk).min(DRAFT_SWA_WINDOW);
                 offset += chunk;
             }
@@ -1255,7 +1266,7 @@ impl InklingDFlash2Executor {
             let st = stream.raw();
             let eps = draft_weights.spec.rms_eps;
             let base_pos = self.inject_pos;
-            let swa_len = (self.inject_pos.max(0) as usize).min(DRAFT_SWA_WINDOW) as i32;
+            let swa_len = self.valid_len.min(DRAFT_SWA_WINDOW) as i32;
             let m8 = DRAFT_BLOCK_SIZE as i32;
 
             if self.embed_norm_noise {

@@ -895,6 +895,128 @@ impl<T> DeviceBuf<T> {
         }
     }
 
+    pub fn zero_range_async(
+        &self,
+        elem_offset: usize,
+        elem_count: usize,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if elem_count == 0 {
+            return Ok(());
+        }
+        let end = elem_offset
+            .checked_add(elem_count)
+            .ok_or_else(|| "zero_range_async overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "zero_range_async out of bounds: {}..{} > {}",
+                elem_offset, end, self.len
+            ));
+        }
+        #[cfg(abyss_rocm)]
+        {
+            let bytes = elem_count * std::mem::size_of::<T>();
+            hip_check(
+                unsafe {
+                    hipMemsetAsync(
+                        self.ptr.add(elem_offset) as *mut c_void,
+                        0,
+                        bytes,
+                        stream.raw(),
+                    )
+                },
+                "hipMemsetAsync(range)",
+            )
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+            Ok(())
+        }
+    }
+
+    pub fn copy_from_host_async_at(
+        &mut self,
+        elem_offset: usize,
+        src: &[T],
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let end = elem_offset
+            .checked_add(src.len())
+            .ok_or_else(|| "H2D copy_at overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "H2D copy_at overflow: {}..{} > {}",
+                elem_offset, end, self.len
+            ));
+        }
+        #[cfg(abyss_rocm)]
+        {
+            let bytes = src.len() * std::mem::size_of::<T>();
+            hip_check(
+                unsafe {
+                    hipMemcpyAsync(
+                        self.ptr.add(elem_offset) as *mut c_void,
+                        src.as_ptr() as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        stream.raw(),
+                    )
+                },
+                "hipMemcpyAsync(H2D at)",
+            )
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (src, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+    }
+
+    pub fn copy_to_host_async_at(
+        &self,
+        elem_offset: usize,
+        dst: &mut [T],
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = elem_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| "D2H copy_at overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "D2H copy_at overflow: {}..{} > {}",
+                elem_offset, end, self.len
+            ));
+        }
+        #[cfg(abyss_rocm)]
+        {
+            let bytes = dst.len() * std::mem::size_of::<T>();
+            hip_check(
+                unsafe {
+                    hipMemcpyAsync(
+                        dst.as_mut_ptr() as *mut c_void,
+                        self.ptr.add(elem_offset) as *const c_void,
+                        bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                        stream.raw(),
+                    )
+                },
+                "hipMemcpyAsync(D2H at)",
+            )
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (dst, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+    }
+
     pub fn copy_from_host_async(&mut self, src: &[T], stream: &HipStream) -> Result<(), String> {
         if src.len() > self.len {
             return Err(format!(

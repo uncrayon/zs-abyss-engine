@@ -328,13 +328,15 @@ impl TopPDistribution {
                 item.1 *= inv_z;
             }
         } else {
-            let fast_cutoff = max_logit - 11.5 * temperature;
+            // Capture every token within `exp(-13.82) ~= 1e-6` of the peak token so real LLM
+            // distributions (including `top_p = 1.0`) never trigger a 200K+ full-vocab CPU sort.
+            let fast_cutoff = max_logit - 13.8155 * temperature;
             let mut sum_exp = 0.0f64;
             candidates = Vec::with_capacity(256);
 
             for (i, &z) in logits.iter().enumerate() {
                 let scaled = (z - max_logit) * inv_temp;
-                if scaled > -80.0 {
+                if scaled > -20.0 {
                     let w = scaled.exp();
                     sum_exp += w as f64;
                     if z >= fast_cutoff {
@@ -350,16 +352,20 @@ impl TopPDistribution {
                 cand_mass += item.1;
             }
 
-            if cand_mass < top_p && candidates.len() < logits.len() {
+            let effective_top_p = if top_p >= 0.9999 { 0.9999f32 } else { top_p };
+            if cand_mass < effective_top_p && candidates.len() < logits.len() {
                 candidates.clear();
                 for (i, &z) in logits.iter().enumerate() {
                     let scaled = (z - max_logit) * inv_temp;
-                    if scaled > -80.0 {
+                    if scaled > -20.0 {
                         let p = scaled.exp() * inv_z;
-                        if p > 0.0 {
+                        if p >= 1e-6 {
                             candidates.push((i as u32, p));
                         }
                     }
+                }
+                if candidates.is_empty() {
+                    candidates.push((argmax_idx, 1.0));
                 }
             }
 
@@ -378,15 +384,21 @@ impl TopPDistribution {
         }
 
         let mut cum_prob = 0.0f32;
-        let mut keep_len = 0usize;
-        for &(_, p) in &candidates {
-            cum_prob += p;
-            keep_len += 1;
-            if cum_prob >= top_p {
-                break;
+        if top_p >= 0.9999 {
+            for &(_, p) in &candidates {
+                cum_prob += p;
             }
+        } else {
+            let mut keep_len = 0usize;
+            for &(_, p) in &candidates {
+                cum_prob += p;
+                keep_len += 1;
+                if cum_prob >= top_p {
+                    break;
+                }
+            }
+            candidates.truncate(keep_len.max(1));
         }
-        candidates.truncate(keep_len.max(1));
 
         let norm = 1.0 / cum_prob.max(1e-12);
         for item in &mut candidates {
@@ -422,6 +434,33 @@ impl TopPDistribution {
             }
         }
         self.items.last().unwrap().0
+    }
+}
+
+/// Samples a single token from `logits` using independent per-sequence `params`, `recent_tokens`,
+/// and `rng` (restoring any logits temporarily modified by `repeat_penalty`).
+pub fn sample_token_from_logits(
+    logits: &mut [f32],
+    params: &ExtendedSamplingParams,
+    recent_tokens: &[u32],
+    rng: &mut PhiloxRng,
+) -> u32 {
+    if params.is_fast_gpu_greedy() {
+        let mut best_id = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_id = i as u32;
+            }
+        }
+        return best_id;
+    }
+    let dist = TopPDistribution::from_logits_ext_mut(logits, params, recent_tokens);
+    if params.is_greedy() {
+        dist.argmax_token
+    } else {
+        dist.sample(rng)
     }
 }
 
@@ -903,5 +942,40 @@ mod tests {
                 exact
             );
         }
+    }
+
+    #[test]
+    fn test_top_p_one_avoids_full_vocab_sort_stall() {
+        // Simulate a realistic 200K-vocab LLM logit vector with a peaked distribution + long tail.
+        let n_vocab = 200_704usize;
+        let mut logits = vec![-15.0f32; n_vocab];
+        for i in 0..n_vocab {
+            logits[i] = -10.0 - ((i % 97) as f32) * 0.2;
+        }
+        logits[42] = 18.0;
+        logits[100] = 17.2;
+        logits[200] = 16.5;
+        logits[300] = 15.0;
+
+        let params = ExtendedSamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        };
+        let dist = TopPDistribution::from_logits_ext(&logits, &params, &[]);
+        assert_eq!(dist.argmax_token, 42);
+        assert!(
+            dist.items.len() <= 64,
+            "top_p=1.0 should not collect the entire 200K tail, got {} items",
+            dist.items.len()
+        );
+        let sum_p: f32 = dist.items.iter().map(|&(_, p)| p).sum();
+        assert!((sum_p - 1.0).abs() < 1e-4);
+
+        let mut rng = PhiloxRng::new(7);
+        let tok = sample_token_from_logits(&mut logits, &params, &[], &mut rng);
+        assert!(matches!(tok, 42 | 100 | 200 | 300));
     }
 }

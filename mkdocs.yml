@@ -102,6 +102,7 @@ nav:
       - Qwen3.8-27B (v2 Dense): architecture/qwen38-27b.md
       - Qwen3.8-Flash-Next (177B MoE): architecture/qwen38-flash-next.md
       - Inkling-2-Mini (Looped MoE): architecture/inkling-2-mini.md
+      - Continuous Batching (RFC): architecture/continuous-batching-spec.md
   - GPU Kernels:
       - AMD gfx1151 HIP Guide: kernels/gfx1151-guide.md
       - MoE & Looped Kernels: kernels/moe-and-looped.md

@@ -108,6 +108,17 @@ __device__ __forceinline__ int kv_slot_index(int pos, int kv_cap) {
     return (kv_cap > 0) ? (pos % kv_cap) : pos;
 }
 
+template <bool IS_PAGED>
+__device__ __forceinline__ int kv_slot_index_paged(
+    int pos, int kv_cap, const int32_t* __restrict__ block_table
+) {
+    if constexpr (IS_PAGED) {
+        return (block_table[pos >> 6] << 6) | (pos & 63);
+    } else {
+        return (kv_cap > 0) ? (pos % kv_cap) : pos;
+    }
+}
+
 __device__ __forceinline__ float compute_log_tau(int pos, int log_scale_floor, float log_scale_alpha) {
     if (log_scale_alpha == 0.0f || log_scale_floor <= 0) return 1.0f;
     const float ratio = static_cast<float>(pos + 1) / static_cast<float>(log_scale_floor);
@@ -297,7 +308,7 @@ __device__ __forceinline__ uint32_t warp_unpack_k128_group12(uint32_t kw, int la
 
 // Q L2 clip (+ Full tau) -> WHT R(Q) -> q_rot_out; R L2 clip (+ Full tau) -> r_out
 // grid(M, 6) (6 * 4 = 24 Q heads), block(128) = 4 waves (1 wave per Q head!)
-template <bool IS_GRAPH>
+template <bool IS_GRAPH, bool IS_BATCHED = false>
 __global__ __launch_bounds__(128, 4)
 void k_inkling_qr_prep_rot_turbo4(
     const float* __restrict__ q_in,
@@ -322,8 +333,7 @@ void k_inkling_qr_prep_rot_turbo4(
     const int qh   = int(blockIdx.y) * 4 + wave;
     if (t >= M || qh >= TQ_Q_HEADS) return;
 
-    const int base_pos = IS_GRAPH ? *d_pos : base_pos_val;
-    const int q_pos    = base_pos + t;
+    const int q_pos    = IS_BATCHED ? d_pos[t] : ((IS_GRAPH ? *d_pos : base_pos_val) + t);
     const float tau    = is_swa ? 1.0f : compute_log_tau(q_pos, log_scale_floor, log_scale_alpha);
 
     const int d0 = lane * 4;
@@ -538,7 +548,7 @@ void k_inkling_turbo4_project_s_wmma(
 
 // Fused K/V sconv (+ dynamic Full taps) + K L2 clip + V RMSNorm + 8-KV-head TurboQuant4 D=128 encode!
 // grid(M), block(256) = 8 waves (1 wave per KV head!), 20.6 KiB LDS -> 3 WGs/CU, 0 spills!
-template <bool IS_GRAPH>
+template <bool IS_GRAPH, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(256, 3)
 void k_inkling_kv_prep_encode_turbo4(
     const float* __restrict__ k_raw_in,
@@ -549,24 +559,34 @@ void k_inkling_kv_prep_encode_turbo4(
     const float* __restrict__ k_dyn_taps_opt,
     const float* __restrict__ v_dyn_taps_opt,
     const float* __restrict__ tq_params,
-    float* __restrict__ k_conv_hist,
-    float* __restrict__ v_conv_hist,
-    uint8_t* __restrict__ k_cache,
-    uint8_t* __restrict__ v_cache,
+    float* __restrict__ k_conv_hist_in,
+    float* __restrict__ v_conv_hist_in,
+    uint8_t* __restrict__ k_cache_in,
+    uint8_t* __restrict__ v_cache_in,
     int kv_cap,
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos,
     float qk_clip,
     float rms_eps,
-    int update_hist_inline // 1 only when M == 1 && update_conv_hist != 0
+    int update_hist_inline, // 1 when M == 1 (or IS_BATCHED) && update_conv_hist != 0
+    const int32_t* __restrict__ d_block_tables = nullptr,
+    int max_pages_per_seq = 0,
+    const int32_t* __restrict__ d_slot_ids = nullptr,
+    size_t hist_slot_stride_floats = 0,
+    size_t cache_slot_stride_bytes = 0
 ) {
     const int t = int(blockIdx.x);
     if (t >= M) return;
 
-    const int base_pos = IS_GRAPH ? *d_pos : base_pos_val;
-    const int q_pos    = base_pos + t;
-    const int slot     = kv_slot_index(q_pos, kv_cap);
+    const int q_pos = IS_BATCHED ? d_pos[t] : ((IS_GRAPH ? *d_pos : base_pos_val) + t);
+    const int seq_slot = IS_BATCHED ? d_slot_ids[t] : 0;
+    float* k_conv_hist = IS_BATCHED ? (k_conv_hist_in + size_t(seq_slot) * hist_slot_stride_floats) : k_conv_hist_in;
+    float* v_conv_hist = IS_BATCHED ? (v_conv_hist_in + size_t(seq_slot) * hist_slot_stride_floats) : v_conv_hist_in;
+    uint8_t* k_cache = IS_BATCHED ? (k_cache_in + size_t(seq_slot) * cache_slot_stride_bytes) : k_cache_in;
+    uint8_t* v_cache = IS_BATCHED ? (v_cache_in + size_t(seq_slot) * cache_slot_stride_bytes) : v_cache_in;
+    const int32_t* bt = IS_PAGED ? (IS_BATCHED ? (d_block_tables + size_t(t) * max_pages_per_seq) : d_block_tables) : nullptr;
+    const int slot = kv_slot_index_paged<IS_PAGED>(q_pos, kv_cap, bt);
 
     const int tid  = int(threadIdx.x); // 0..255
     const int kv_h = tid >> 5;         // 0..7
@@ -607,14 +627,21 @@ void k_inkling_kv_prep_encode_turbo4(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int ch = kv_h * TQ_DIM + d0 + i;
-            auto rpad = [&](int idx) -> float {
-                return (idx < 3) ? hist[size_t(idx) * KV_DIM + ch]
-                                 : raw[size_t(idx - 3) * KV_DIM + ch];
-            };
-            const float x0 = rpad(t + 0);
-            const float x1 = rpad(t + 1);
-            const float x2 = rpad(t + 2);
+            float x0, x1, x2;
             const float x3 = raw[size_t(t) * KV_DIM + ch];
+            if constexpr (IS_BATCHED) {
+                x0 = hist[size_t(0) * KV_DIM + ch];
+                x1 = hist[size_t(1) * KV_DIM + ch];
+                x2 = hist[size_t(2) * KV_DIM + ch];
+            } else {
+                auto rpad = [&](int idx) -> float {
+                    return (idx < 3) ? hist[size_t(idx) * KV_DIM + ch]
+                                     : raw[size_t(idx - 3) * KV_DIM + ch];
+                };
+                x0 = rpad(t + 0);
+                x1 = rpad(t + 1);
+                x2 = rpad(t + 2);
+            }
             out_x1[i] = x1; out_x2[i] = x2; out_x3[i] = x3;
             const float w0 = read_typed_f32(cw, conv_w_type, size_t(ch) * 4 + 0) + dt3;
             const float w1 = read_typed_f32(cw, conv_w_type, size_t(ch) * 4 + 1) + dt2;
@@ -860,7 +887,7 @@ void k_inkling_turbo4_kv_commit_batched(
 // 3. Zero-kq_b 3-Q-Head-Shared 4-Token-Tiled Split-K TurboQuant4 Decode (M <= 8 & _graph)
 //    grid(8 kv_heads, M, n_splits), block(96) = 3 waves (3 GQA Q heads!), 4.7 KiB LDS!
 // ============================================================================
-template <bool SPLIT_K, bool IS_GRAPH>
+template <bool SPLIT_K, bool IS_GRAPH, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(96, 4)
 void k_inkling_flash_attn_turbo4_decode(
     const float* __restrict__ q_rot,        // [M, 24, 128]
@@ -869,8 +896,8 @@ void k_inkling_flash_attn_turbo4_decode(
     const float* __restrict__ rel_bias,     // [n_extent, 16]
     const float* __restrict__ sinks,        // [M, 24]
     const float* __restrict__ gate_opt,     // optional [M, 24, 128]
-    const uint8_t* __restrict__ k_cache,    // [kv_cap_or_max, 8, 72]
-    const uint8_t* __restrict__ v_cache,    // [kv_cap_or_max, 8, 72]
+    const uint8_t* __restrict__ k_cache_in, // [kv_cap_or_max, 8, 72]
+    const uint8_t* __restrict__ v_cache_in, // [kv_cap_or_max, 8, 72]
     const float* __restrict__ tq_params,    // [16686]
     float* __restrict__ attn_out,           // [M, 24, 128] (!SPLIT_K)
     float* __restrict__ partial_o,          // [M, 24, n_splits, 128] (SPLIT_K)
@@ -882,10 +909,14 @@ void k_inkling_flash_attn_turbo4_decode(
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos,
-    int n_splits
+    int n_splits,
+    const int32_t* __restrict__ d_block_tables = nullptr,
+    int max_pages_per_seq = 0,
+    const int32_t* __restrict__ d_slot_ids = nullptr,
+    size_t cache_slot_stride_bytes = 0
 ) {
     const int kv_h     = int(blockIdx.x); // 0..7
-    const int m        = int(blockIdx.y); // 0..M-1
+    const int m        = int(blockIdx.y); // 0..M-1 (or 0..B-1 when IS_BATCHED)
     const int sp       = int(blockIdx.z); // 0..n_splits-1
     const int tid      = int(threadIdx.x); // 0..95
     const int wave     = tid >> 5;         // 0..2 -> 3 GQA Q heads!
@@ -894,8 +925,11 @@ void k_inkling_flash_attn_turbo4_decode(
     const int q_h      = kv_h * TQ_GQA_RATIO + wave;
     if (m >= M) return;
 
-    const int base_pos = IS_GRAPH ? *d_pos : base_pos_val;
-    const int q_pos    = base_pos + m;
+    const int q_pos    = IS_BATCHED ? d_pos[m] : ((IS_GRAPH ? *d_pos : base_pos_val) + m);
+    const int seq_slot = IS_BATCHED ? d_slot_ids[m] : 0;
+    const uint8_t* k_cache = IS_BATCHED ? (k_cache_in + size_t(seq_slot) * cache_slot_stride_bytes) : k_cache_in;
+    const uint8_t* v_cache = IS_BATCHED ? (v_cache_in + size_t(seq_slot) * cache_slot_stride_bytes) : v_cache_in;
+    const int32_t* bt = IS_PAGED ? (IS_BATCHED ? (d_block_tables + size_t(m) * max_pages_per_seq) : d_block_tables) : nullptr;
     const int kv_min   = is_swa ? max(0, q_pos - swa_window + 1) : 0;
     const int kv_max   = q_pos + 1;
 
@@ -944,7 +978,7 @@ void k_inkling_flash_attn_turbo4_decode(
             const int tk1 = wave * 2 + 1;
             uint32_t kw0 = 0u, kw1 = 0u, vw0 = 0u, vw1 = 0u;
             if (tk0 < n_cur) {
-                const int slot0 = kv_slot_index(kp0 + tk0, kv_cap);
+                const int slot0 = kv_slot_index_paged<IS_PAGED>(kp0 + tk0, kv_cap, bt);
                 const size_t off0 = (size_t(slot0) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 if (lane < TQ_HEAD_U32) {
                     kw0 = reinterpret_cast<const uint32_t*>(k_cache + off0)[lane];
@@ -952,7 +986,7 @@ void k_inkling_flash_attn_turbo4_decode(
                 }
             }
             if (tk1 < n_cur) {
-                const int slot1 = kv_slot_index(kp0 + tk1, kv_cap);
+                const int slot1 = kv_slot_index_paged<IS_PAGED>(kp0 + tk1, kv_cap, bt);
                 const size_t off1 = (size_t(slot1) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 if (lane < TQ_HEAD_U32) {
                     kw1 = reinterpret_cast<const uint32_t*>(k_cache + off1)[lane];
@@ -1092,7 +1126,7 @@ void k_inkling_flash_attn_turbo4_decode(
 //     Reads each 72B K+V packet ONCE across ALL 3 GQA Q-heads AND ALL M queries!
 //     Flips 128K-256K DFlash2 M=8 KV bandwidth from 8x to 1x (~5.5x faster)!
 // ============================================================================
-template <int M_TILE, bool SPLIT_K, bool IS_GRAPH>
+template <int M_TILE, bool SPLIT_K, bool IS_GRAPH, bool IS_PAGED = false>
 __global__ __launch_bounds__(96, 3)
 void k_inkling_flash_attn_turbo4_decode_multi_m(
     const float* __restrict__ q_rot,        // [M, 24, 128]
@@ -1114,7 +1148,8 @@ void k_inkling_flash_attn_turbo4_decode_multi_m(
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos,
-    int n_splits
+    int n_splits,
+    const int32_t* __restrict__ bt = nullptr
 ) {
     const int kv_h     = int(blockIdx.x); // 0..7
     const int sp       = int(blockIdx.z); // 0..n_splits-1
@@ -1173,7 +1208,7 @@ void k_inkling_flash_attn_turbo4_decode_multi_m(
             const int tk1 = wave * 2 + 1;
             uint32_t kw0 = 0u, kw1 = 0u, vw0 = 0u, vw1 = 0u;
             if (tk0 < n_cur) {
-                const int slot0 = kv_slot_index(kp0 + tk0, kv_cap);
+                const int slot0 = kv_slot_index_paged<IS_PAGED>(kp0 + tk0, kv_cap, bt);
                 const size_t off0 = (size_t(slot0) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 if (lane < TQ_HEAD_U32) {
                     kw0 = reinterpret_cast<const uint32_t*>(k_cache + off0)[lane];
@@ -1181,7 +1216,7 @@ void k_inkling_flash_attn_turbo4_decode_multi_m(
                 }
             }
             if (tk1 < n_cur) {
-                const int slot1 = kv_slot_index(kp0 + tk1, kv_cap);
+                const int slot1 = kv_slot_index_paged<IS_PAGED>(kp0 + tk1, kv_cap, bt);
                 const size_t off1 = (size_t(slot1) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 if (lane < TQ_HEAD_U32) {
                     kw1 = reinterpret_cast<const uint32_t*>(k_cache + off1)[lane];
@@ -1337,7 +1372,7 @@ void k_inkling_flash_attn_turbo4_decode_multi_m(
 //     Only 12 hardware WMMAs per 16 KV tokens across ALL M<=8 queries (~10x faster than scalar @ 128K!)
 //     Flips 128K-256K DFlash2 M=8 from compute-bound (115 ms FullL) to ~10-14 ms FullL (beats M=1 by 2x!)
 // ============================================================================
-template <bool IS_GRAPH>
+template <bool IS_GRAPH, bool IS_PAGED = false>
 __global__ __launch_bounds__(192, 2)
 void k_inkling_flash_attn_turbo4_decode_multi_m_wmma(
     const float* __restrict__ q_rot,        // [M, 24, 128]
@@ -1357,7 +1392,8 @@ void k_inkling_flash_attn_turbo4_decode_multi_m_wmma(
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos,
-    int n_splits
+    int n_splits,
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int kv_h    = int(blockIdx.x); // 0..7
     const int sp      = int(blockIdx.z); // 0..n_splits-1
@@ -1453,17 +1489,17 @@ void k_inkling_flash_attn_turbo4_decode_multi_m_wmma(
         uint32_t vw0 = 0u, vw1 = 0u, vw2 = 0u;
         if (lane < TQ_HEAD_U32) {
             if (r0 < n_cur) {
-                const size_t off = (size_t(kv_slot_index(kp0 + r0, kv_cap)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
+                const size_t off = (size_t(kv_slot_index_paged<IS_PAGED>(kp0 + r0, kv_cap, block_table)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 kw0 = reinterpret_cast<const uint32_t*>(k_cache + off)[lane];
                 vw0 = reinterpret_cast<const uint32_t*>(v_cache + off)[lane];
             }
             if (r1 < n_cur) {
-                const size_t off = (size_t(kv_slot_index(kp0 + r1, kv_cap)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
+                const size_t off = (size_t(kv_slot_index_paged<IS_PAGED>(kp0 + r1, kv_cap, block_table)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 kw1 = reinterpret_cast<const uint32_t*>(k_cache + off)[lane];
                 vw1 = reinterpret_cast<const uint32_t*>(v_cache + off)[lane];
             }
             if (r2 < n_cur) {
-                const size_t off = (size_t(kv_slot_index(kp0 + r2, kv_cap)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
+                const size_t off = (size_t(kv_slot_index_paged<IS_PAGED>(kp0 + r2, kv_cap, block_table)) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES;
                 kw2 = reinterpret_cast<const uint32_t*>(k_cache + off)[lane];
                 vw2 = reinterpret_cast<const uint32_t*>(v_cache + off)[lane];
             }
@@ -1697,6 +1733,7 @@ void k_inkling_flash_attn_turbo4_splitk_reduce(
 //    grid((M + 31) / 32, 24 q_heads), block(128) = 4 waves (2 M-tiles x 2 D-halves = 64 dims/wave)
 //    16.8 KiB LDS, ~96 VGPRs, 0 spills!
 // ============================================================================
+template <bool IS_PAGED = false>
 __global__ __launch_bounds__(128, 2)
 void k_inkling_flash_attn_turbo4_prefill_wmma(
     const float* __restrict__ q_rot,        // [M, 24, 128]
@@ -1714,7 +1751,8 @@ void k_inkling_flash_attn_turbo4_prefill_wmma(
     int swa_window,
     int n_extent,
     int M,
-    int base_pos
+    int base_pos,
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int q_block = int(blockIdx.x) * 32;
     const int q_h     = int(blockIdx.y);
@@ -1842,13 +1880,14 @@ void k_inkling_flash_attn_turbo4_prefill_wmma(
 
     for (int kv_start = kv_min; kv_start < kv_max; kv_start += 32) {
         const int n_cur = min(32, kv_max - kv_start);
+        const int paged_base = IS_PAGED ? ((block_table[kv_start >> 6] << 6) | (kv_start & 63)) : 0;
 
         // Phase A1: Cooperatively unpack 32 K packets (4 waves x 8 tokens/wave)
         #pragma unroll 1
         for (int rep = 0; rep < 8; ++rep) {
             const int r_idx = rep * 4 + wave;
             if (r_idx < n_cur) {
-                const int slot = kv_slot_index(kv_start + r_idx, kv_cap);
+                const int slot = IS_PAGED ? (paged_base + r_idx) : kv_slot_index(kv_start + r_idx, kv_cap);
                 const uint32_t* kp = reinterpret_cast<const uint32_t*>(
                     k_cache + (size_t(slot) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES);
                 if (lane == 0) {
@@ -2040,7 +2079,7 @@ void k_inkling_flash_attn_turbo4_prefill_wmma(
         for (int rep = 0; rep < 8; ++rep) {
             const int r_idx = rep * 4 + wave;
             if (r_idx < n_cur) {
-                const int slot = kv_slot_index(kv_start + r_idx, kv_cap);
+                const int slot = IS_PAGED ? (paged_base + r_idx) : kv_slot_index(kv_start + r_idx, kv_cap);
                 const uint32_t* vp = reinterpret_cast<const uint32_t*>(
                     v_cache + (size_t(slot) * TQ_KV_HEADS + kv_h) * TQ_HEAD_BYTES);
                 const float v_sc   = __uint_as_float(vp[0]) * TQ_INV_SQRT_DIM;
@@ -2444,7 +2483,7 @@ int inkling_flash_attn_turbo4(
     const auto* vc = static_cast<const uint8_t*>(v_cache);
 
     if (M > 8) {
-        hipLaunchKernelGGL(k_inkling_flash_attn_turbo4_prefill_wmma,
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_prefill_wmma<false>),
             dim3((M + 31) / 32, TQ_Q_HEADS), dim3(128), 0, st,
             q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params, attn_out,
             kv_cap, is_swa, swa_window, n_extent, M, base_pos);
@@ -2620,6 +2659,327 @@ int inkling_flash_attn_turbo4_graph(
 
     hipLaunchKernelGGL(k_inkling_flash_attn_turbo4_splitk_reduce,
         dim3(TQ_Q_HEADS, M), dim3(32), 0, st,
+        part_o, part_ml, gate_opt, tq_params, attn_out, eff_splits);
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_attn_prep_and_store_turbo4_paged(
+    const float* q_in, const float* k_raw_in, const float* v_raw_in, const float* r_in,
+    const float* q_clip_scale, const float* r_clip_scale,
+    const void* k_conv_w, const void* v_conv_w, int conv_w_type,
+    const float* k_dyn_taps_opt, const float* v_dyn_taps_opt,
+    const float* tq_params, float* k_conv_hist, float* v_conv_hist,
+    float* q_rot_out, float* q_proj_out, float* r_out,
+    void* k_cache, void* v_cache, const int32_t* d_block_table_opt,
+    int kv_cap, int is_swa, int M, int base_pos,
+    float qk_clip, float rel_clip, int log_scale_floor, float log_scale_alpha,
+    float rms_eps, int update_conv_hist, inkling_stream_t stream
+) {
+    if (d_block_table_opt == nullptr || is_swa != 0) {
+        return inkling_attn_prep_and_store_turbo4(
+            q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+            k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+            tq_params, k_conv_hist, v_conv_hist, q_rot_out, q_proj_out, r_out,
+            k_cache, v_cache, kv_cap, is_swa, M, base_pos, qk_clip, rel_clip,
+            log_scale_floor, log_scale_alpha, rms_eps, update_conv_hist, stream);
+    }
+    if (M == 0) return 0;
+    if (M < 0 || base_pos < 0 || !q_in || !k_raw_in || !v_raw_in || !r_in ||
+        !q_clip_scale || !r_clip_scale || !k_conv_w || !v_conv_w || !tq_params ||
+        !k_conv_hist || !v_conv_hist || !q_rot_out || !q_proj_out || !r_out ||
+        !k_cache || !v_cache) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+
+    hipLaunchKernelGGL((k_inkling_qr_prep_rot_turbo4<false, false>),
+        dim3(M, TQ_Q_HEADS / 4), dim3(128), 0, st,
+        q_in, r_in, q_clip_scale, r_clip_scale, tq_params, q_rot_out, r_out,
+        is_swa, M, base_pos, nullptr, qk_clip, rel_clip, log_scale_floor, log_scale_alpha);
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    const size_t n_q_rows = size_t(M) * TQ_Q_HEADS;
+    if (M > 8) {
+        hipLaunchKernelGGL(k_inkling_turbo4_project_s_wmma,
+            dim3(static_cast<unsigned int>((n_q_rows + 63) / 64), TQ_DIM / 64), dim3(128), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    } else if (n_q_rows <= 64) {
+        hipLaunchKernelGGL((k_inkling_turbo4_project_s<8>),
+            dim3(static_cast<unsigned int>((n_q_rows + 7) / 8), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    } else {
+        hipLaunchKernelGGL((k_inkling_turbo4_project_s<32>),
+            dim3(static_cast<unsigned int>((n_q_rows + 31) / 32), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    }
+    e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    const int inline_hist = (M == 1 && update_conv_hist != 0) ? 1 : 0;
+    hipLaunchKernelGGL((k_inkling_kv_prep_encode_turbo4<false, true, false>),
+        dim3(M), dim3(256), 0, st,
+        k_raw_in, v_raw_in, k_conv_w, v_conv_w, conv_w_type,
+        k_dyn_taps_opt, v_dyn_taps_opt, tq_params,
+        k_conv_hist, v_conv_hist,
+        static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+        kv_cap, M, base_pos, nullptr, qk_clip, rms_eps, inline_hist,
+        d_block_table_opt, 0, nullptr, 0, 0);
+    e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    if (M > 1 && update_conv_hist != 0) {
+        hipLaunchKernelGGL(k_inkling_turbo4_sconv_commit_pair,
+            dim3((TQ_KV_HEADS * TQ_DIM + 255) / 256), dim3(256), 0, st,
+            k_conv_hist, v_conv_hist, k_raw_in, v_raw_in, M);
+        e = hipGetLastError();
+        if (e != hipSuccess) return static_cast<int>(e);
+    }
+    return 0;
+}
+
+int inkling_attn_prep_and_store_turbo4_batched(
+    const float* q_in, const float* k_raw_in, const float* v_raw_in, const float* r_in,
+    const float* q_clip_scale, const float* r_clip_scale,
+    const void* k_conv_w, const void* v_conv_w, int conv_w_type,
+    const float* k_dyn_taps_opt, const float* v_dyn_taps_opt,
+    const float* tq_params, float* kv_conv_hist_pool,
+    size_t kv_hist_slot_stride_floats, size_t k_hist_layer_off_floats, size_t v_hist_layer_off_floats,
+    float* q_rot_out, float* q_proj_out, float* r_out,
+    void* k_cache_base, void* v_cache_base, size_t cache_slot_stride_bytes,
+    const int32_t* d_block_tables_opt, int max_pages_per_seq,
+    const int32_t* d_pos, const int32_t* d_slot_ids,
+    int kv_cap, int is_swa, int B,
+    float qk_clip, float rel_clip, int log_scale_floor, float log_scale_alpha,
+    float rms_eps, int update_conv_hist, inkling_stream_t stream
+) {
+    if (B == 0) return 0;
+    if (B < 0 || !q_in || !k_raw_in || !v_raw_in || !r_in || !q_clip_scale || !r_clip_scale ||
+        !k_conv_w || !v_conv_w || !tq_params || !kv_conv_hist_pool || !q_rot_out || !q_proj_out ||
+        !r_out || !k_cache_base || !v_cache_base || !d_pos || !d_slot_ids) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+
+    hipLaunchKernelGGL((k_inkling_qr_prep_rot_turbo4<true, true>),
+        dim3(B, TQ_Q_HEADS / 4), dim3(128), 0, st,
+        q_in, r_in, q_clip_scale, r_clip_scale, tq_params, q_rot_out, r_out,
+        is_swa, B, 0, d_pos, qk_clip, rel_clip, log_scale_floor, log_scale_alpha);
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    const size_t n_q_rows = size_t(B) * TQ_Q_HEADS;
+    if (n_q_rows <= 64) {
+        hipLaunchKernelGGL((k_inkling_turbo4_project_s<8>),
+            dim3(static_cast<unsigned int>((n_q_rows + 7) / 8), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    } else {
+        hipLaunchKernelGGL((k_inkling_turbo4_project_s<32>),
+            dim3(static_cast<unsigned int>((n_q_rows + 31) / 32), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    }
+    e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    float* k_hist_base = kv_conv_hist_pool + k_hist_layer_off_floats;
+    float* v_hist_base = kv_conv_hist_pool + v_hist_layer_off_floats;
+    const bool is_paged = (d_block_tables_opt != nullptr && is_swa == 0);
+    if (is_paged) {
+        hipLaunchKernelGGL((k_inkling_kv_prep_encode_turbo4<true, true, true>),
+            dim3(B), dim3(256), 0, st,
+            k_raw_in, v_raw_in, k_conv_w, v_conv_w, conv_w_type,
+            k_dyn_taps_opt, v_dyn_taps_opt, tq_params,
+            k_hist_base, v_hist_base,
+            static_cast<uint8_t*>(k_cache_base), static_cast<uint8_t*>(v_cache_base),
+            kv_cap, B, 0, d_pos, qk_clip, rms_eps, update_conv_hist ? 1 : 0,
+            d_block_tables_opt, max_pages_per_seq, d_slot_ids,
+            kv_hist_slot_stride_floats, cache_slot_stride_bytes);
+    } else {
+        hipLaunchKernelGGL((k_inkling_kv_prep_encode_turbo4<true, false, true>),
+            dim3(B), dim3(256), 0, st,
+            k_raw_in, v_raw_in, k_conv_w, v_conv_w, conv_w_type,
+            k_dyn_taps_opt, v_dyn_taps_opt, tq_params,
+            k_hist_base, v_hist_base,
+            static_cast<uint8_t*>(k_cache_base), static_cast<uint8_t*>(v_cache_base),
+            kv_cap, B, 0, d_pos, qk_clip, rms_eps, update_conv_hist ? 1 : 0,
+            nullptr, 0, d_slot_ids,
+            kv_hist_slot_stride_floats, cache_slot_stride_bytes);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_flash_attn_turbo4_paged(
+    const float* q_rot, const float* q_proj, const float* r,
+    const float* rel_bias, const float* sinks, const float* gate_opt,
+    const void* k_cache, const void* v_cache, const int32_t* d_block_table_opt,
+    const float* tq_params, float* attn_out,
+    void* workspace_opt, size_t workspace_bytes,
+    int kv_cap, int is_swa, int swa_window, int n_extent,
+    int M, int base_pos, inkling_stream_t stream
+) {
+    if (d_block_table_opt == nullptr || is_swa != 0) {
+        return inkling_flash_attn_turbo4(
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, k_cache, v_cache,
+            tq_params, attn_out, workspace_opt, workspace_bytes,
+            kv_cap, is_swa, swa_window, n_extent, M, base_pos, stream);
+    }
+    if (M == 0) return 0;
+    if (M < 0 || base_pos < 0 || !q_rot || !q_proj || !r || !rel_bias || !sinks ||
+        !k_cache || !v_cache || !tq_params || !attn_out) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const auto* kc = static_cast<const uint8_t*>(k_cache);
+    const auto* vc = static_cast<const uint8_t*>(v_cache);
+
+    if (M > 8) {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_prefill_wmma<true>),
+            dim3((M + 31) / 32, TQ_Q_HEADS), dim3(128), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params, attn_out,
+            kv_cap, is_swa, swa_window, n_extent, M, base_pos, d_block_table_opt);
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const int max_kv_len = base_pos + M;
+    int n_splits = 1;
+    const size_t req_ws = inkling_turbo4_attn_workspace_bytes(M);
+    if (workspace_opt != nullptr && workspace_bytes >= req_ws) {
+        if (max_kv_len <= 1024)      n_splits = 8;
+        else if (max_kv_len < 4096)  n_splits = 16;
+        else if (max_kv_len < 32768) n_splits = 32;
+        else                         n_splits = TQ_MAX_SPLITS;
+    }
+
+    if (n_splits <= 1) {
+        if (M == 1) {
+            hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<false, false, true, false>),
+                dim3(TQ_KV_HEADS, 1, 1), dim3(96), 0, st,
+                q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+                attn_out, nullptr, nullptr, kv_cap, is_swa, swa_window, n_extent,
+                M, base_pos, nullptr, 1, d_block_table_opt, 0, nullptr, 0);
+        } else if (M <= 4) {
+            hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode_multi_m<4, false, false, true>),
+                dim3(TQ_KV_HEADS, 1, 1), dim3(96), 0, st,
+                q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+                attn_out, nullptr, nullptr, kv_cap, is_swa, swa_window, n_extent,
+                M, base_pos, nullptr, 1, d_block_table_opt);
+        } else {
+            hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode_multi_m<8, false, false, true>),
+                dim3(TQ_KV_HEADS, 1, 1), dim3(96), 0, st,
+                q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+                attn_out, nullptr, nullptr, kv_cap, is_swa, swa_window, n_extent,
+                M, base_pos, nullptr, 1, d_block_table_opt);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const size_t part_o_bytes = align_up_256(size_t(M) * TQ_Q_HEADS * n_splits * TQ_DIM * sizeof(float));
+    float*  part_o  = static_cast<float*>(workspace_opt);
+    float2* part_ml = reinterpret_cast<float2*>(static_cast<uint8_t*>(workspace_opt) + part_o_bytes);
+
+    if (M == 1) {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<true, false, true, false>),
+            dim3(TQ_KV_HEADS, 1, n_splits), dim3(96), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+            nullptr, part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            M, base_pos, nullptr, n_splits, d_block_table_opt, 0, nullptr, 0);
+    } else if (n_splits >= 16) {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode_multi_m_wmma<false, true>),
+            dim3(TQ_KV_HEADS, 1, n_splits), dim3(192), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, kc, vc, tq_params,
+            part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            M, base_pos, nullptr, n_splits, d_block_table_opt);
+    } else if (M <= 4) {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode_multi_m<4, true, false, true>),
+            dim3(TQ_KV_HEADS, 1, n_splits), dim3(96), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+            nullptr, part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            M, base_pos, nullptr, n_splits, d_block_table_opt);
+    } else {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode_multi_m<8, true, false, true>),
+            dim3(TQ_KV_HEADS, 1, n_splits), dim3(96), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+            nullptr, part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            M, base_pos, nullptr, n_splits, d_block_table_opt);
+    }
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    hipLaunchKernelGGL(k_inkling_flash_attn_turbo4_splitk_reduce,
+        dim3(TQ_Q_HEADS, M), dim3(32), 0, st,
+        part_o, part_ml, gate_opt, tq_params, attn_out, n_splits);
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_flash_attn_turbo4_batched(
+    const float* q_rot, const float* q_proj, const float* r,
+    const float* rel_bias, const float* sinks, const float* gate_opt,
+    const void* k_cache_base, const void* v_cache_base,
+    size_t cache_slot_stride_bytes, const int32_t* d_block_tables_opt, int max_pages_per_seq,
+    const int32_t* d_pos, const int32_t* d_slot_ids,
+    const float* tq_params, float* attn_out,
+    void* workspace_opt, size_t workspace_bytes,
+    int kv_cap, int is_swa, int swa_window, int n_extent,
+    int B, int fixed_n_splits, inkling_stream_t stream
+) {
+    if (B <= 0 || B > 8 || !d_pos || !d_slot_ids || fixed_n_splits <= 0 ||
+        fixed_n_splits > TQ_MAX_SPLITS || !q_rot || !q_proj || !r || !rel_bias || !sinks ||
+        !k_cache_base || !v_cache_base || !tq_params || !attn_out) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const auto* kc = static_cast<const uint8_t*>(k_cache_base);
+    const auto* vc = static_cast<const uint8_t*>(v_cache_base);
+    const bool is_paged = (d_block_tables_opt != nullptr && is_swa == 0);
+
+    const size_t req_ws = inkling_turbo4_attn_workspace_bytes(B);
+    int eff_splits = fixed_n_splits;
+    if (B == 1 && eff_splits < 8 && workspace_opt != nullptr && workspace_bytes >= req_ws) {
+        eff_splits = 8;
+    }
+
+    if (eff_splits <= 1) {
+        if (is_paged) {
+            hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<false, true, true, true>),
+                dim3(TQ_KV_HEADS, B, 1), dim3(96), 0, st,
+                q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+                attn_out, nullptr, nullptr, kv_cap, is_swa, swa_window, n_extent,
+                B, 0, d_pos, 1, d_block_tables_opt, max_pages_per_seq, d_slot_ids, cache_slot_stride_bytes);
+        } else {
+            hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<false, true, false, true>),
+                dim3(TQ_KV_HEADS, B, 1), dim3(96), 0, st,
+                q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+                attn_out, nullptr, nullptr, kv_cap, is_swa, swa_window, n_extent,
+                B, 0, d_pos, 1, nullptr, 0, d_slot_ids, cache_slot_stride_bytes);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    if (!workspace_opt || workspace_bytes < req_ws) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const size_t part_o_bytes = align_up_256(size_t(B) * TQ_Q_HEADS * eff_splits * TQ_DIM * sizeof(float));
+    float*  part_o  = static_cast<float*>(workspace_opt);
+    float2* part_ml = reinterpret_cast<float2*>(static_cast<uint8_t*>(workspace_opt) + part_o_bytes);
+
+    if (is_paged) {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<true, true, true, true>),
+            dim3(TQ_KV_HEADS, B, eff_splits), dim3(96), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+            nullptr, part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            B, 0, d_pos, eff_splits, d_block_tables_opt, max_pages_per_seq, d_slot_ids, cache_slot_stride_bytes);
+    } else {
+        hipLaunchKernelGGL((k_inkling_flash_attn_turbo4_decode<true, true, false, true>),
+            dim3(TQ_KV_HEADS, B, eff_splits), dim3(96), 0, st,
+            q_rot, q_proj, r, rel_bias, sinks, gate_opt, kc, vc, tq_params,
+            nullptr, part_o, part_ml, kv_cap, is_swa, swa_window, n_extent,
+            B, 0, d_pos, eff_splits, nullptr, 0, d_slot_ids, cache_slot_stride_bytes);
+    }
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    hipLaunchKernelGGL(k_inkling_flash_attn_turbo4_splitk_reduce,
+        dim3(TQ_Q_HEADS, B), dim3(32), 0, st,
         part_o, part_ml, gate_opt, tq_params, attn_out, eff_splits);
     return static_cast<int>(hipGetLastError());
 }

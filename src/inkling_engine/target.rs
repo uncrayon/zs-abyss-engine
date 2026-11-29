@@ -27,23 +27,29 @@ use crate::inkling_engine::ffi::{
 };
 use crate::inkling_engine::residency::InklingWeights;
 use crate::inkling_engine::{InklingLogicalVisit, InklingSpec, LOOP_CTRL_COUNT};
+use crate::paged_kv::KV_PAGE_SIZE;
 use crate::quant::KvCacheType;
 use crate::sampler::{ExtendedSamplingParams, PhiloxRng};
+use crate::scheduler::BatchedDecodeItem;
 
 #[cfg(abyss_rocm)]
 use crate::inkling_engine::ffi::{
-    hip_check, inkling_attn_prep_and_store, inkling_attn_prep_and_store_graph,
-    inkling_attn_prep_and_store_turbo4, inkling_attn_prep_and_store_turbo4_graph,
+    hip_check, inkling_attn_prep_and_store, inkling_attn_prep_and_store_batched,
+    inkling_attn_prep_and_store_graph, inkling_attn_prep_and_store_paged,
+    inkling_attn_prep_and_store_turbo4, inkling_attn_prep_and_store_turbo4_batched,
+    inkling_attn_prep_and_store_turbo4_graph, inkling_attn_prep_and_store_turbo4_paged,
     inkling_attn_res_mix, inkling_dflash_capture_hidden, inkling_flash_attn,
-    inkling_flash_attn_graph, inkling_flash_attn_turbo4, inkling_flash_attn_turbo4_graph,
-    inkling_flash_attn_workspace_bytes, inkling_gemm_f32, inkling_gemm_q8_1,
-    inkling_kv_slot_bytes, inkling_lm_head_logits, inkling_lm_head_workspace_bytes,
-    inkling_loop_ctrl_apply_norm, inkling_loop_ctrl_fused, inkling_loop_ctrl_norm_concat,
-    inkling_loop_ctrl_norm_down, inkling_loop_ctrl_workspace_bytes,
-    inkling_moe_down_workspace_bytes, inkling_moe_router_topk, inkling_moe_router_workspace_bytes,
-    inkling_moe_w13_situ, inkling_moe_w2_accum, inkling_push_block_f32, inkling_q8_1_row_bytes,
-    inkling_quantize_x_q8_1, inkling_rmsnorm_f32, inkling_sconv_commit_batched,
-    inkling_sconv_residual, inkling_turbo4_attn_workspace_bytes, inkling_turbo4_build_params,
+    inkling_flash_attn_batched, inkling_flash_attn_graph, inkling_flash_attn_paged,
+    inkling_flash_attn_turbo4, inkling_flash_attn_turbo4_batched, inkling_flash_attn_turbo4_graph,
+    inkling_flash_attn_turbo4_paged, inkling_flash_attn_workspace_bytes, inkling_gemm_f32,
+    inkling_gemm_q8_1, inkling_kv_slot_bytes, inkling_lm_head_logits,
+    inkling_lm_head_workspace_bytes, inkling_loop_ctrl_apply_norm, inkling_loop_ctrl_fused,
+    inkling_loop_ctrl_norm_concat, inkling_loop_ctrl_norm_down,
+    inkling_loop_ctrl_workspace_bytes, inkling_moe_down_workspace_bytes, inkling_moe_router_topk,
+    inkling_moe_router_workspace_bytes, inkling_moe_w13_situ, inkling_moe_w2_accum,
+    inkling_push_block_f32, inkling_q8_1_row_bytes, inkling_quantize_x_q8_1, inkling_rmsnorm_f32,
+    inkling_sconv_commit_batched, inkling_sconv_residual, inkling_sconv_residual_batched,
+    inkling_turbo4_attn_workspace_bytes, inkling_turbo4_build_params,
     inkling_turbo4_kv_slot_bytes, InklingStream,
 };
 #[cfg(abyss_rocm)]
@@ -51,7 +57,7 @@ use crate::inkling_engine::residency::{GpuTensor, InklingAttnNorm};
 #[cfg(abyss_rocm)]
 use crate::quant::GgmlType;
 #[cfg(abyss_rocm)]
-use crate::sampler::TopPDistribution;
+use crate::sampler::{sample_token_from_logits, TopPDistribution};
 #[cfg(abyss_rocm)]
 use std::ffi::c_void;
 
@@ -584,18 +590,48 @@ fn dispatch_inkling_gemm(
     hip_check(rc, label)
 }
 
+#[cfg(abyss_rocm)]
+#[derive(Clone, Copy)]
+enum InklingDispatchMode {
+    Linear {
+        base_pos: usize,
+        graph_bucket: Option<InklingDecodeGraphBucket>,
+    },
+    SingleSeqPaged {
+        slot_id: usize,
+        base_pos: usize,
+        d_block_table: *const i32,
+    },
+    BatchedPaged {
+        fixed_swa_splits: i32,
+        fixed_full_splits: i32,
+        is_graph: bool,
+    },
+}
+
+/// Magic header for compact `1024`-token live SWA + `sconv` Host-RAM checkpoints.
+const INKLING_COMPACT_CKPT_MAGIC: u64 = 0x494E_4B53_5741_0001;
+
 pub struct InklingTargetExecutor {
-    // Drop order is load-bearing: destroy captured HIP Graph exec BEFORE freeing any DeviceBuf!
+    // Drop order is load-bearing: destroy captured HIP Graph execs BEFORE freeing any DeviceBuf!
     decode_graph: Option<(InklingDecodeGraphKey, HipGraphExec)>,
+    batched_b1_graph: Option<(InklingDecodeGraphKey, HipGraphExec)>,
 
     pub ctx_size: usize,
     pub swa_kv_cap: usize,
     pub full_max_kv_slots: usize,
+    pub max_slots: usize,
+    pub num_kv_pages: usize,
+    pub max_pages_per_seq: usize,
+    pub is_paged_pool: bool,
     pub kv_type: KvCacheType,
     pub kv_code: i32,
     pub kv_slot_bytes: usize,
     pub swa_kv_layer_bytes: usize,
+    pub swa_slot_stride_bytes: usize,
     pub full_kv_layer_bytes: usize,
+    pub kv_hist_slot_stride_floats: usize,
+    pub post_hist_slot_stride_floats: usize,
     pub n_past: usize,
     prefill_cap: usize,
     hip_graph_enabled: bool,
@@ -631,6 +667,14 @@ pub struct InklingTargetExecutor {
     pinned_embd: [PinnedBuf<f32>; 2],
     pinned_step_pos: [PinnedBuf<i32>; 2],
     d_step_pos: DeviceBuf<i32>,
+    // Batched B <= 8 & B = 1 Paged HIP Graph metadata buffers
+    pinned_batch_pos: [PinnedBuf<i32>; 2],
+    pinned_batch_slot_ids: [PinnedBuf<i32>; 2],
+    pinned_batch_block_tables: PinnedBuf<i32>,
+    d_batch_pos: DeviceBuf<i32>,
+    d_batch_slot_ids: DeviceBuf<i32>,
+    d_batch_block_tables: DeviceBuf<i32>,
+    b1_bt_shadow: Vec<u32>,
     ev_h2d: [HipEvent; 2],
     h2d_recorded: [bool; 2],
     h2d_slot: usize,
@@ -716,6 +760,56 @@ impl InklingTargetExecutor {
         weights: &InklingWeights,
         ctx_size: usize,
         kv_type: KvCacheType,
+        extract_steps: Vec<usize>,
+        stream: &HipStream,
+    ) -> Result<Self, String> {
+        Self::new_internal(weights, ctx_size, kv_type, 1, None, extract_steps, stream)
+    }
+
+    /// Allocates `InklingTargetExecutor` with an `max_slots`-slot active GPU recurrent pool
+    /// (`sconv` + `2080`-slot SWA ring) and a unified `num_kv_pages × 64`-token Paged Full KV pool.
+    pub fn new_paged_pool(
+        weights: &InklingWeights,
+        ctx_size: usize,
+        kv_type: KvCacheType,
+        max_slots: usize,
+        num_kv_pages: usize,
+        extract_steps: Vec<usize>,
+        stream: &HipStream,
+    ) -> Result<Self, String> {
+        let slots = max_slots.clamp(1, MAX_VERIFY_M);
+        let pages = num_kv_pages.max(ctx_size.div_ceil(KV_PAGE_SIZE));
+        Self::new_internal(
+            weights,
+            ctx_size,
+            kv_type,
+            slots,
+            Some(pages),
+            extract_steps,
+            stream,
+        )
+    }
+
+    /// Computes how many `64`-token physical Full KV pages fit inside `kv_pool_gb` GiB.
+    pub fn pages_for_kv_pool_gb(
+        spec: &InklingSpec,
+        kv_type: KvCacheType,
+        kv_pool_gb: f64,
+        ctx_size: usize,
+    ) -> Result<usize, String> {
+        let plan = InklingMemoryPlan::compute(spec, ctx_size.min(4096), kv_type)?;
+        let bytes_per_page = plan.n_full_logical * 2 * KV_PAGE_SIZE * plan.kv_slot_bytes;
+        let target_bytes = (kv_pool_gb.max(1.0) * (1024.0 * 1024.0 * 1024.0)) as usize;
+        let min_pages = ctx_size.div_ceil(KV_PAGE_SIZE);
+        Ok((target_bytes / bytes_per_page).max(min_pages))
+    }
+
+    fn new_internal(
+        weights: &InklingWeights,
+        ctx_size: usize,
+        kv_type: KvCacheType,
+        max_slots: usize,
+        paged_kv_pages: Option<usize>,
         extract_steps: Vec<usize>,
         stream: &HipStream,
     ) -> Result<Self, String> {
@@ -847,16 +941,53 @@ impl InklingTargetExecutor {
             buf
         };
 
+        let is_paged_pool = paged_kv_pages.is_some();
+        let swa_kv_cap = if is_paged_pool {
+            // 1024 window + 1024 prefill chunk + 32 alignment margin for `& ~31` over-read.
+            spec.swa_window + DEFAULT_PREFILL_CHUNK + 32
+        } else {
+            plan.swa_kv_cap
+        };
+        let swa_kv_layer_bytes = swa_kv_cap * plan.kv_slot_bytes;
+        let swa_slot_stride_bytes = plan.n_swa_logical * swa_kv_layer_bytes;
+        let total_swa_bytes = max_slots * swa_slot_stride_bytes;
+
+        let max_pages_per_seq = ctx_size.div_ceil(KV_PAGE_SIZE) + 2;
+        let (num_kv_pages, full_max_kv_slots, full_kv_layer_bytes, total_full_bytes) =
+            if let Some(pages) = paged_kv_pages {
+                let slots = pages * KV_PAGE_SIZE;
+                let layer_b = slots * plan.kv_slot_bytes;
+                (pages, slots, layer_b, plan.n_full_logical * layer_b)
+            } else {
+                (
+                    plan.full_max_kv_slots.div_ceil(KV_PAGE_SIZE),
+                    plan.full_max_kv_slots,
+                    plan.full_kv_layer_bytes,
+                    plan.full_k_cache_bytes,
+                )
+            };
+
+        let kv_hist_slot_stride_floats = plan.kv_conv_hist_bytes / 4;
+        let post_hist_slot_stride_floats = plan.post_conv_hist_bytes / 4;
+
         let exec = Self {
             decode_graph: None,
+            batched_b1_graph: None,
             ctx_size,
-            swa_kv_cap: plan.swa_kv_cap,
-            full_max_kv_slots: plan.full_max_kv_slots,
+            swa_kv_cap,
+            full_max_kv_slots,
+            max_slots,
+            num_kv_pages,
+            max_pages_per_seq,
+            is_paged_pool,
             kv_type,
             kv_code,
             kv_slot_bytes: plan.kv_slot_bytes,
-            swa_kv_layer_bytes: plan.swa_kv_layer_bytes,
-            full_kv_layer_bytes: plan.full_kv_layer_bytes,
+            swa_kv_layer_bytes,
+            swa_slot_stride_bytes,
+            full_kv_layer_bytes,
+            kv_hist_slot_stride_floats,
+            post_hist_slot_stride_floats,
             n_past: 0,
             prefill_cap,
             hip_graph_enabled,
@@ -887,18 +1018,37 @@ impl InklingTargetExecutor {
             ],
             pinned_step_pos: [PinnedBuf::alloc(1)?, PinnedBuf::alloc(1)?],
             d_step_pos: DeviceBuf::alloc_zeroed(1, stream)?,
+            pinned_batch_pos: [
+                PinnedBuf::alloc(MAX_VERIFY_M)?,
+                PinnedBuf::alloc(MAX_VERIFY_M)?,
+            ],
+            pinned_batch_slot_ids: [
+                PinnedBuf::alloc(MAX_VERIFY_M)?,
+                PinnedBuf::alloc(MAX_VERIFY_M)?,
+            ],
+            pinned_batch_block_tables: PinnedBuf::alloc(MAX_VERIFY_M * max_pages_per_seq)?,
+            d_batch_pos: DeviceBuf::alloc_zeroed(MAX_VERIFY_M, stream)?,
+            d_batch_slot_ids: DeviceBuf::alloc_zeroed(MAX_VERIFY_M, stream)?,
+            d_batch_block_tables: DeviceBuf::alloc_zeroed(MAX_VERIFY_M * max_pages_per_seq, stream)?,
+            b1_bt_shadow: Vec::with_capacity(max_pages_per_seq),
             ev_h2d: [HipEvent::new()?, HipEvent::new()?],
             h2d_recorded: [false, false],
             h2d_slot: 0,
             pinned_argmax_ids: PinnedBuf::alloc(MAX_VERIFY_M)?,
             pinned_argmax_vals: PinnedBuf::alloc(MAX_VERIFY_M)?,
             pinned_logits: PinnedBuf::alloc(MAX_VERIFY_M * vocab_unpadded)?,
-            swa_k_cache: DeviceBuf::alloc_zeroed(plan.swa_k_cache_bytes, stream)?,
-            swa_v_cache: DeviceBuf::alloc_zeroed(plan.swa_v_cache_bytes, stream)?,
-            full_k_cache: DeviceBuf::alloc_zeroed(plan.full_k_cache_bytes, stream)?,
-            full_v_cache: DeviceBuf::alloc_zeroed(plan.full_v_cache_bytes, stream)?,
-            kv_conv_hist_all: DeviceBuf::alloc_zeroed(plan.kv_conv_hist_bytes / 4, stream)?,
-            post_conv_hist_all: DeviceBuf::alloc_zeroed(plan.post_conv_hist_bytes / 4, stream)?,
+            swa_k_cache: DeviceBuf::alloc_zeroed(total_swa_bytes, stream)?,
+            swa_v_cache: DeviceBuf::alloc_zeroed(total_swa_bytes, stream)?,
+            full_k_cache: DeviceBuf::alloc_zeroed(total_full_bytes, stream)?,
+            full_v_cache: DeviceBuf::alloc_zeroed(total_full_bytes, stream)?,
+            kv_conv_hist_all: DeviceBuf::alloc_zeroed(
+                max_slots * kv_hist_slot_stride_floats,
+                stream,
+            )?,
+            post_conv_hist_all: DeviceBuf::alloc_zeroed(
+                max_slots * post_hist_slot_stride_floats,
+                stream,
+            )?,
             kv_conv_raw_verify: DeviceBuf::alloc_zeroed(
                 n_logical * 2 * MAX_VERIFY_M * kv_dim,
                 stream,
@@ -1031,10 +1181,23 @@ impl InklingTargetExecutor {
         self.hip_graph_enabled
     }
 
+    #[inline]
+    pub fn max_paged_prefill_chunk(&self) -> usize {
+        if self.is_paged_pool {
+            self.swa_kv_cap
+                .saturating_sub(self.spec.swa_window + 32)
+                .min(self.prefill_cap)
+                .max(64)
+        } else {
+            self.prefill_cap
+        }
+    }
+
     pub fn invalidate_graphs(&mut self, stream: &HipStream) -> Result<(), String> {
-        if self.decode_graph.is_some() {
+        if self.decode_graph.is_some() || self.batched_b1_graph.is_some() {
             stream.sync()?;
             self.decode_graph = None;
+            self.batched_b1_graph = None;
         }
         Ok(())
     }
@@ -1042,13 +1205,273 @@ impl InklingTargetExecutor {
     pub fn reset(&mut self, stream: &HipStream) -> Result<(), String> {
         self.kv_conv_hist_all.zero_async(stream)?;
         self.post_conv_hist_all.zero_async(stream)?;
+        self.b1_bt_shadow.clear();
         self.n_past = 0;
         Ok(())
+    }
+
+    /// Resets a single active slot's recurrent state (`sconv` histories + SWA ring) cleanly.
+    pub fn reset_slot(&mut self, slot_id: usize, stream: &HipStream) -> Result<(), String> {
+        if slot_id >= self.max_slots {
+            return Err(format!(
+                "reset_slot: slot_id {} >= max_slots {}",
+                slot_id, self.max_slots
+            ));
+        }
+        self.kv_conv_hist_all.zero_range_async(
+            slot_id * self.kv_hist_slot_stride_floats,
+            self.kv_hist_slot_stride_floats,
+            stream,
+        )?;
+        self.post_conv_hist_all.zero_range_async(
+            slot_id * self.post_hist_slot_stride_floats,
+            self.post_hist_slot_stride_floats,
+            stream,
+        )?;
+        Ok(())
+    }
+
+    /// Captures a compact Host-RAM recurrent checkpoint for `slot_id` at exact `pos_tokens`:
+    /// copies `sconv` (`3.66 MiB`) + ONLY the `min(pos_tokens, 1024)` live trailing SWA tokens
+    /// per layer (`~85 MiB` `q8_0` / `~45 MiB` `turbo4` — `3x` smaller than full ring!).
+    pub fn snapshot_slot_compact(
+        &self,
+        slot_id: usize,
+        pos_tokens: usize,
+        stream: &HipStream,
+    ) -> Result<Vec<u8>, String> {
+        if slot_id >= self.max_slots {
+            return Err(format!("snapshot_slot_compact: invalid slot {}", slot_id));
+        }
+        let n_live = pos_tokens.min(self.spec.swa_window);
+        let n_swa = self.slot_kv_index.iter().filter(|&&(s, _)| s).count();
+        let kv_hist_bytes = self.kv_hist_slot_stride_floats * 4;
+        let post_hist_bytes = self.post_hist_slot_stride_floats * 4;
+        let swa_layer_live_bytes = n_live * self.kv_slot_bytes;
+        let total_bytes = 24 + kv_hist_bytes + post_hist_bytes + n_swa * 2 * swa_layer_live_bytes;
+
+        let mut blob = Vec::<u8>::with_capacity(total_bytes);
+        blob.extend_from_slice(&INKLING_COMPACT_CKPT_MAGIC.to_le_bytes());
+        blob.extend_from_slice(&(pos_tokens as u32).to_le_bytes());
+        blob.extend_from_slice(&(n_live as u32).to_le_bytes());
+        blob.extend_from_slice(&self.kv_code.to_le_bytes());
+        blob.extend_from_slice(&(self.kv_slot_bytes as u32).to_le_bytes());
+
+        #[cfg(abyss_rocm)]
+        {
+            let mut kv_h = Vec::<f32>::with_capacity(self.kv_hist_slot_stride_floats);
+            let mut post_h = Vec::<f32>::with_capacity(self.post_hist_slot_stride_floats);
+            unsafe {
+                kv_h.set_len(self.kv_hist_slot_stride_floats);
+                post_h.set_len(self.post_hist_slot_stride_floats);
+            }
+            self.kv_conv_hist_all.copy_to_host_async_at(
+                slot_id * self.kv_hist_slot_stride_floats,
+                &mut kv_h,
+                stream,
+            )?;
+            self.post_conv_hist_all.copy_to_host_async_at(
+                slot_id * self.post_hist_slot_stride_floats,
+                &mut post_h,
+                stream,
+            )?;
+
+            // Allocate tail region for live SWA slices without zero-filling!
+            let swa_total = n_swa * 2 * swa_layer_live_bytes;
+            let mut swa_buf = Vec::<u8>::with_capacity(swa_total);
+            unsafe {
+                swa_buf.set_len(swa_total);
+            }
+
+            if n_live > 0 {
+                let start_pos = pos_tokens - n_live;
+                let ring_start = start_pos % self.swa_kv_cap;
+                let first_len = n_live.min(self.swa_kv_cap - ring_start);
+                let second_len = n_live - first_len;
+                let first_bytes = first_len * self.kv_slot_bytes;
+                let second_bytes = second_len * self.kv_slot_bytes;
+                let slot_base = slot_id * self.swa_slot_stride_bytes;
+
+                for layer_idx in 0..n_swa {
+                    let layer_dev_base = slot_base + layer_idx * self.swa_kv_layer_bytes;
+                    let k_dst_off = (layer_idx * 2) * swa_layer_live_bytes;
+                    let v_dst_off = (layer_idx * 2 + 1) * swa_layer_live_bytes;
+
+                    self.swa_k_cache.copy_to_host_async_at(
+                        layer_dev_base + ring_start * self.kv_slot_bytes,
+                        &mut swa_buf[k_dst_off..k_dst_off + first_bytes],
+                        stream,
+                    )?;
+                    if second_bytes > 0 {
+                        self.swa_k_cache.copy_to_host_async_at(
+                            layer_dev_base,
+                            &mut swa_buf[k_dst_off + first_bytes..k_dst_off + swa_layer_live_bytes],
+                            stream,
+                        )?;
+                    }
+                    self.swa_v_cache.copy_to_host_async_at(
+                        layer_dev_base + ring_start * self.kv_slot_bytes,
+                        &mut swa_buf[v_dst_off..v_dst_off + first_bytes],
+                        stream,
+                    )?;
+                    if second_bytes > 0 {
+                        self.swa_v_cache.copy_to_host_async_at(
+                            layer_dev_base,
+                            &mut swa_buf[v_dst_off + first_bytes..v_dst_off + swa_layer_live_bytes],
+                            stream,
+                        )?;
+                    }
+                }
+            }
+            stream.sync()?;
+
+            let kv_bytes_slice = unsafe {
+                std::slice::from_raw_parts(kv_h.as_ptr() as *const u8, kv_hist_bytes)
+            };
+            let post_bytes_slice = unsafe {
+                std::slice::from_raw_parts(post_h.as_ptr() as *const u8, post_hist_bytes)
+            };
+            blob.extend_from_slice(kv_bytes_slice);
+            blob.extend_from_slice(post_bytes_slice);
+            blob.extend_from_slice(&swa_buf);
+            Ok(blob)
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+            blob.resize(total_bytes, 0);
+            Ok(blob)
+        }
+    }
+
+    /// Restores a compact Host-RAM recurrent checkpoint into `slot_id`.
+    pub fn restore_slot_compact(
+        &mut self,
+        slot_id: usize,
+        blob: &[u8],
+        stream: &HipStream,
+    ) -> Result<usize, String> {
+        if slot_id >= self.max_slots {
+            return Err(format!("restore_slot_compact: invalid slot {}", slot_id));
+        }
+        if blob.len() < 24 {
+            return Err("Compact Inkling checkpoint truncated".into());
+        }
+        let magic = u64::from_le_bytes(blob[0..8].try_into().unwrap());
+        if magic != INKLING_COMPACT_CKPT_MAGIC {
+            return Err("Invalid Inkling compact checkpoint magic".into());
+        }
+        let pos_tokens = u32::from_le_bytes(blob[8..12].try_into().unwrap()) as usize;
+        let n_live = u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize;
+        let kv_code = i32::from_le_bytes(blob[16..20].try_into().unwrap());
+        let kv_slot_bytes = u32::from_le_bytes(blob[20..24].try_into().unwrap()) as usize;
+        if kv_code != self.kv_code || kv_slot_bytes != self.kv_slot_bytes {
+            return Err("Inkling compact checkpoint KV format mismatch".into());
+        }
+
+        let n_swa = self.slot_kv_index.iter().filter(|&&(s, _)| s).count();
+        let kv_hist_bytes = self.kv_hist_slot_stride_floats * 4;
+        let post_hist_bytes = self.post_hist_slot_stride_floats * 4;
+        let swa_layer_live_bytes = n_live * self.kv_slot_bytes;
+        let expected = 24 + kv_hist_bytes + post_hist_bytes + n_swa * 2 * swa_layer_live_bytes;
+        if blob.len() != expected {
+            return Err(format!(
+                "Inkling compact checkpoint byte size mismatch: got {}, expected {}",
+                blob.len(),
+                expected
+            ));
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let kv_off = 24;
+            let post_off = kv_off + kv_hist_bytes;
+            let swa_off = post_off + post_hist_bytes;
+
+            let mut kv_h = vec![0.0f32; self.kv_hist_slot_stride_floats];
+            let mut post_h = vec![0.0f32; self.post_hist_slot_stride_floats];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    blob[kv_off..post_off].as_ptr(),
+                    kv_h.as_mut_ptr() as *mut u8,
+                    kv_hist_bytes,
+                );
+                std::ptr::copy_nonoverlapping(
+                    blob[post_off..swa_off].as_ptr(),
+                    post_h.as_mut_ptr() as *mut u8,
+                    post_hist_bytes,
+                );
+            }
+            self.kv_conv_hist_all.copy_from_host_async_at(
+                slot_id * self.kv_hist_slot_stride_floats,
+                &kv_h,
+                stream,
+            )?;
+            self.post_conv_hist_all.copy_from_host_async_at(
+                slot_id * self.post_hist_slot_stride_floats,
+                &post_h,
+                stream,
+            )?;
+
+            if n_live > 0 {
+                let start_pos = pos_tokens - n_live;
+                let ring_start = start_pos % self.swa_kv_cap;
+                let first_len = n_live.min(self.swa_kv_cap - ring_start);
+                let second_len = n_live - first_len;
+                let first_bytes = first_len * self.kv_slot_bytes;
+                let second_bytes = second_len * self.kv_slot_bytes;
+                let slot_base = slot_id * self.swa_slot_stride_bytes;
+                let swa_slice = &blob[swa_off..];
+
+                for layer_idx in 0..n_swa {
+                    let layer_dev_base = slot_base + layer_idx * self.swa_kv_layer_bytes;
+                    let k_src_off = (layer_idx * 2) * swa_layer_live_bytes;
+                    let v_src_off = (layer_idx * 2 + 1) * swa_layer_live_bytes;
+
+                    self.swa_k_cache.copy_from_host_async_at(
+                        layer_dev_base + ring_start * self.kv_slot_bytes,
+                        &swa_slice[k_src_off..k_src_off + first_bytes],
+                        stream,
+                    )?;
+                    if second_bytes > 0 {
+                        self.swa_k_cache.copy_from_host_async_at(
+                            layer_dev_base,
+                            &swa_slice[k_src_off + first_bytes..k_src_off + swa_layer_live_bytes],
+                            stream,
+                        )?;
+                    }
+                    self.swa_v_cache.copy_from_host_async_at(
+                        layer_dev_base + ring_start * self.kv_slot_bytes,
+                        &swa_slice[v_src_off..v_src_off + first_bytes],
+                        stream,
+                    )?;
+                    if second_bytes > 0 {
+                        self.swa_v_cache.copy_from_host_async_at(
+                            layer_dev_base,
+                            &swa_slice[v_src_off + first_bytes..v_src_off + swa_layer_live_bytes],
+                            stream,
+                        )?;
+                    }
+                }
+            }
+            stream.sync()?;
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+        }
+        Ok(pos_tokens)
     }
 
     pub fn set_kv_type(&mut self, kv_type: KvCacheType, stream: &HipStream) -> Result<(), String> {
         if kv_type == self.kv_type {
             return self.reset(stream);
+        }
+        if self.is_paged_pool {
+            return Err(
+                "Dynamic KV type switching is not supported in continuous-batching paged pool mode"
+                    .to_string(),
+            );
         }
         let kv_code = kv_type_to_inkling_code(kv_type)?;
         let plan = InklingMemoryPlan::compute(&self.spec, self.ctx_size, kv_type)?;
@@ -1171,6 +1594,150 @@ impl InklingTargetExecutor {
         Ok(())
     }
 
+    /// Double-buffered pinned CPU embedding lookup + per-sequence `(pos, slot_id)` staging
+    /// into `d_embd`, `d_batch_pos`, and `d_batch_slot_ids` for `B = 1..=8` batched/paged steps.
+    #[cfg(abyss_rocm)]
+    fn stage_batch_embd_and_meta_h2d(
+        &mut self,
+        weights: &InklingWeights,
+        tokens: &[u32],
+        positions: &[i32],
+        slot_ids: &[i32],
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        if b == 0 || b > MAX_VERIFY_M || positions.len() != b || slot_ids.len() != b {
+            return Err(format!(
+                "stage_batch_embd_and_meta_h2d: invalid batch size {} (max {})",
+                b, MAX_VERIFY_M
+            ));
+        }
+        let slot = self.h2d_slot;
+        self.h2d_slot ^= 1;
+        if self.h2d_recorded[slot] {
+            self.ev_h2d[slot].sync()?;
+        }
+        let n_floats = b * self.embd;
+        weights
+            .token_embd
+            .embed_tokens_into(tokens, &mut self.pinned_embd[slot].as_mut_slice()[..n_floats]);
+        self.pinned_batch_pos[slot].as_mut_slice()[..b].copy_from_slice(positions);
+        self.pinned_batch_slot_ids[slot].as_mut_slice()[..b].copy_from_slice(slot_ids);
+
+        let t_h2d = self.profiler.mark_start(stream);
+        self.d_embd
+            .copy_from_host_async(&self.pinned_embd[slot].as_slice()[..n_floats], stream)?;
+        self.d_batch_pos.copy_from_host_async_at(
+            0,
+            &self.pinned_batch_pos[slot].as_slice()[..b],
+            stream,
+        )?;
+        self.d_batch_slot_ids.copy_from_host_async_at(
+            0,
+            &self.pinned_batch_slot_ids[slot].as_slice()[..b],
+            stream,
+        )?;
+        self.profiler
+            .mark_end(InklingProfileStage::EmbedAndNorm, t_h2d, stream);
+        self.ev_h2d[slot].record(stream)?;
+        self.h2d_recorded[slot] = true;
+        Ok(())
+    }
+
+    /// Uploads a single sequence's Full-KV block table into row 0 of `d_batch_block_tables`.
+    /// Uses `b1_bt_shadow` so steady-state `B = 1` decode copies `0 B` for 63/64 steps and
+    /// only `4 B` on each `64`-token page boundary!
+    #[cfg(abyss_rocm)]
+    fn upload_single_block_table(
+        &mut self,
+        block_table: &[u32],
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        let len = block_table.len();
+        if len > self.max_pages_per_seq {
+            return Err(format!(
+                "block_table len {} exceeds max_pages_per_seq {}",
+                len, self.max_pages_per_seq
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if self.b1_bt_shadow.as_slice() == block_table {
+            return Ok(());
+        }
+        let shadow_len = self.b1_bt_shadow.len();
+        if len > shadow_len && block_table[..shadow_len] == self.b1_bt_shadow[..] {
+            // Pure append: writes to disjoint tail `[shadow_len..len]` of pinned buffer!
+            let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[shadow_len..len];
+            for (d, &p) in dst.iter_mut().zip(&block_table[shadow_len..len]) {
+                *d = p as i32;
+            }
+            self.d_batch_block_tables.copy_from_host_async_at(
+                shadow_len,
+                &self.pinned_batch_block_tables.as_slice()[shadow_len..len],
+                stream,
+            )?;
+            self.b1_bt_shadow.extend_from_slice(&block_table[shadow_len..len]);
+            return Ok(());
+        }
+        // Full row-0 rewrite (sequence switch or return from B > 1): sync stream first so no
+        // prior async DMA is still reading `pinned_batch_block_tables[0..]`.
+        stream.sync()?;
+        let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[..len];
+        for (d, &p) in dst.iter_mut().zip(block_table.iter()) {
+            *d = p as i32;
+        }
+        self.d_batch_block_tables.copy_from_host_async_at(
+            0,
+            &self.pinned_batch_block_tables.as_slice()[..len],
+            stream,
+        )?;
+        self.b1_bt_shadow.clear();
+        self.b1_bt_shadow.extend_from_slice(block_table);
+        Ok(())
+    }
+
+    /// Uploads per-sequence block tables for a `B = 2..=8` continuous batching decode tick.
+    #[cfg(abyss_rocm)]
+    fn upload_batch_block_tables(
+        &mut self,
+        items: &[BatchedDecodeItem<'_>],
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        let stride = self.max_pages_per_seq;
+        // If an un-synced single-seq prefill chunk ran just before this batch tick, wait for its
+        // H2D DMA before rewriting row 0 of `pinned_batch_block_tables`. Steady-state B>1 ticks
+        // already end in `stream.sync()` and keep `b1_bt_shadow` empty (zero extra sync).
+        if !self.b1_bt_shadow.is_empty() {
+            stream.sync()?;
+            self.b1_bt_shadow.clear();
+        }
+        for (row, item) in items.iter().enumerate() {
+            let len = item.block_table.len();
+            if len > stride {
+                return Err(format!(
+                    "batched item {} block_table len {} > max_pages_per_seq {}",
+                    row, len, stride
+                ));
+            }
+            if len == 0 {
+                continue;
+            }
+            let base = row * stride;
+            let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[base..base + len];
+            for (d, &p) in dst.iter_mut().zip(item.block_table.iter()) {
+                *d = p as i32;
+            }
+            self.d_batch_block_tables.copy_from_host_async_at(
+                base,
+                &self.pinned_batch_block_tables.as_slice()[base..base + len],
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Copies `[M, embd]` from `src_dev` into feature slot `feat_slot` of `d_captured_features`
     /// (`[M, n_extract * embd]` interleaved per token) via pure GPU kernel (100% HIP-Graph-safe!).
     #[cfg(abyss_rocm)]
@@ -1222,6 +1789,34 @@ impl InklingTargetExecutor {
         graph_bucket: Option<InklingDecodeGraphBucket>,
         stream: &HipStream,
     ) -> Result<(), String> {
+        self.record_forward_body_with_mode(
+            weights,
+            m,
+            InklingDispatchMode::Linear {
+                base_pos,
+                graph_bucket,
+            },
+            update_hist,
+            capture_features,
+            need_any_final_norm,
+            need_all_final_norm,
+            stream,
+        )
+    }
+
+    #[cfg(abyss_rocm)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_forward_body_with_mode(
+        &mut self,
+        weights: &InklingWeights,
+        m: usize,
+        dispatch_mode: InklingDispatchMode,
+        update_hist: bool,
+        capture_features: bool,
+        need_any_final_norm: bool,
+        need_all_final_norm: bool,
+        stream: &HipStream,
+    ) -> Result<(), String> {
         let st = stream.raw();
         let m_i32 = m as i32;
         let h = self.embd;
@@ -1253,7 +1848,11 @@ impl InklingTargetExecutor {
         } else {
             std::ptr::null_mut()
         };
-        let is_graph = graph_bucket.is_some();
+        let is_graph = match dispatch_mode {
+            InklingDispatchMode::Linear { graph_bucket, .. } => graph_bucket.is_some(),
+            InklingDispatchMode::SingleSeqPaged { .. } => false,
+            InklingDispatchMode::BatchedPaged { is_graph, .. } => is_graph,
+        };
         let prof = !is_graph && self.profiler.enabled;
 
         // 1. Embedding RMSNorm: d_embd -> d_cur
@@ -1883,8 +2482,12 @@ impl InklingTargetExecutor {
             let t_prep = if prof { self.profiler.mark_start(stream) } else { None };
             let (slot_is_swa, sub_idx) = self.slot_kv_index[slot];
             debug_assert_eq!(slot_is_swa, is_swa);
+            let active_slot = match dispatch_mode {
+                InklingDispatchMode::SingleSeqPaged { slot_id, .. } => slot_id,
+                _ => 0usize,
+            };
             let (k_cache_ptr, v_cache_ptr, kv_cap_i32) = if is_swa {
-                let off = sub_idx * self.swa_kv_layer_bytes;
+                let off = active_slot * self.swa_slot_stride_bytes + sub_idx * self.swa_kv_layer_bytes;
                 unsafe {
                     (
                         self.swa_k_cache.as_mut_ptr().add(off) as *mut c_void,
@@ -1902,15 +2505,17 @@ impl InklingTargetExecutor {
                     )
                 }
             };
+            let k_hist_layer_off = (2 * slot) * 3 * self.kv_dim;
+            let v_hist_layer_off = (2 * slot + 1) * 3 * self.kv_dim;
             let k_hist_ptr = unsafe {
                 self.kv_conv_hist_all
                     .as_mut_ptr()
-                    .add((2 * slot) * 3 * self.kv_dim)
+                    .add(active_slot * self.kv_hist_slot_stride_floats + k_hist_layer_off)
             };
             let v_hist_ptr = unsafe {
                 self.kv_conv_hist_all
                     .as_mut_ptr()
-                    .add((2 * slot + 1) * 3 * self.kv_dim)
+                    .add(active_slot * self.kv_hist_slot_stride_floats + v_hist_layer_off)
             };
             let k_dyn_opt = if is_swa {
                 std::ptr::null()
@@ -1923,158 +2528,351 @@ impl InklingTargetExecutor {
                 self.d_v_dyn.as_ptr()
             };
 
-            if self.kv_code == INKLING_KV_TURBO4 {
-                if is_graph {
-                    hip_check(
-                        unsafe {
-                            inkling_attn_prep_and_store_turbo4_graph(
-                                self.d_q_raw.as_ptr(),
-                                k_raw_mut as *const f32,
-                                v_raw_mut as *const f32,
-                                self.d_r_raw.as_ptr(),
-                                layer.attn_q_clip.as_f32_ptr(),
-                                layer.attn_rel_clip.as_f32_ptr(),
-                                layer.attn_k_conv.dev_ptr,
-                                layer.attn_v_conv.dev_ptr,
-                                layer.attn_k_conv.dtype_id(),
-                                k_dyn_opt,
-                                v_dyn_opt,
-                                self.d_tq_params.as_ptr(),
-                                k_hist_ptr,
-                                v_hist_ptr,
-                                self.d_q_out.as_mut_ptr(),
-                                self.d_q_proj.as_mut_ptr(),
-                                self.d_r_out.as_mut_ptr(),
-                                k_cache_ptr,
-                                v_cache_ptr,
-                                kv_cap_i32,
-                                is_swa_i32,
-                                m_i32,
-                                self.d_step_pos.as_ptr(),
-                                qk_clip,
-                                rel_clip,
-                                log_floor,
-                                log_alpha,
-                                eps,
-                                upd_i32,
-                                st,
-                            )
-                        },
-                        "inkling attn_prep_and_store_turbo4_graph",
-                    )?;
-                } else {
-                    hip_check(
-                        unsafe {
-                            inkling_attn_prep_and_store_turbo4(
-                                self.d_q_raw.as_ptr(),
-                                k_raw_mut as *const f32,
-                                v_raw_mut as *const f32,
-                                self.d_r_raw.as_ptr(),
-                                layer.attn_q_clip.as_f32_ptr(),
-                                layer.attn_rel_clip.as_f32_ptr(),
-                                layer.attn_k_conv.dev_ptr,
-                                layer.attn_v_conv.dev_ptr,
-                                layer.attn_k_conv.dtype_id(),
-                                k_dyn_opt,
-                                v_dyn_opt,
-                                self.d_tq_params.as_ptr(),
-                                k_hist_ptr,
-                                v_hist_ptr,
-                                self.d_q_out.as_mut_ptr(),
-                                self.d_q_proj.as_mut_ptr(),
-                                self.d_r_out.as_mut_ptr(),
-                                k_cache_ptr,
-                                v_cache_ptr,
-                                kv_cap_i32,
-                                is_swa_i32,
-                                m_i32,
-                                base_pos as i32,
-                                qk_clip,
-                                rel_clip,
-                                log_floor,
-                                log_alpha,
-                                eps,
-                                upd_i32,
-                                st,
-                            )
-                        },
-                        "inkling attn_prep_and_store_turbo4",
-                    )?;
+            match dispatch_mode {
+                InklingDispatchMode::Linear {
+                    base_pos,
+                    graph_bucket,
+                } => {
+                    let is_lin_graph = graph_bucket.is_some();
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        if is_lin_graph {
+                            hip_check(
+                                unsafe {
+                                    inkling_attn_prep_and_store_turbo4_graph(
+                                        self.d_q_raw.as_ptr(),
+                                        k_raw_mut as *const f32,
+                                        v_raw_mut as *const f32,
+                                        self.d_r_raw.as_ptr(),
+                                        layer.attn_q_clip.as_f32_ptr(),
+                                        layer.attn_rel_clip.as_f32_ptr(),
+                                        layer.attn_k_conv.dev_ptr,
+                                        layer.attn_v_conv.dev_ptr,
+                                        layer.attn_k_conv.dtype_id(),
+                                        k_dyn_opt,
+                                        v_dyn_opt,
+                                        self.d_tq_params.as_ptr(),
+                                        k_hist_ptr,
+                                        v_hist_ptr,
+                                        self.d_q_out.as_mut_ptr(),
+                                        self.d_q_proj.as_mut_ptr(),
+                                        self.d_r_out.as_mut_ptr(),
+                                        k_cache_ptr,
+                                        v_cache_ptr,
+                                        kv_cap_i32,
+                                        is_swa_i32,
+                                        m_i32,
+                                        self.d_step_pos.as_ptr(),
+                                        qk_clip,
+                                        rel_clip,
+                                        log_floor,
+                                        log_alpha,
+                                        eps,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "inkling attn_prep_and_store_turbo4_graph",
+                            )?;
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    inkling_attn_prep_and_store_turbo4(
+                                        self.d_q_raw.as_ptr(),
+                                        k_raw_mut as *const f32,
+                                        v_raw_mut as *const f32,
+                                        self.d_r_raw.as_ptr(),
+                                        layer.attn_q_clip.as_f32_ptr(),
+                                        layer.attn_rel_clip.as_f32_ptr(),
+                                        layer.attn_k_conv.dev_ptr,
+                                        layer.attn_v_conv.dev_ptr,
+                                        layer.attn_k_conv.dtype_id(),
+                                        k_dyn_opt,
+                                        v_dyn_opt,
+                                        self.d_tq_params.as_ptr(),
+                                        k_hist_ptr,
+                                        v_hist_ptr,
+                                        self.d_q_out.as_mut_ptr(),
+                                        self.d_q_proj.as_mut_ptr(),
+                                        self.d_r_out.as_mut_ptr(),
+                                        k_cache_ptr,
+                                        v_cache_ptr,
+                                        kv_cap_i32,
+                                        is_swa_i32,
+                                        m_i32,
+                                        base_pos as i32,
+                                        qk_clip,
+                                        rel_clip,
+                                        log_floor,
+                                        log_alpha,
+                                        eps,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "inkling attn_prep_and_store_turbo4",
+                            )?;
+                        }
+                    } else if is_lin_graph {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store_graph(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    k_hist_ptr,
+                                    v_hist_ptr,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    self.d_step_pos.as_ptr(),
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store_graph",
+                        )?;
+                    } else {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    k_hist_ptr,
+                                    v_hist_ptr,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    base_pos as i32,
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store",
+                        )?;
+                    }
                 }
-            } else if is_graph {
-                hip_check(
-                    unsafe {
-                        inkling_attn_prep_and_store_graph(
-                            self.d_q_raw.as_ptr(),
-                            k_raw_mut as *const f32,
-                            v_raw_mut as *const f32,
-                            self.d_r_raw.as_ptr(),
-                            layer.attn_q_clip.as_f32_ptr(),
-                            layer.attn_rel_clip.as_f32_ptr(),
-                            layer.attn_k_conv.dev_ptr,
-                            layer.attn_v_conv.dev_ptr,
-                            layer.attn_k_conv.dtype_id(),
-                            k_dyn_opt,
-                            v_dyn_opt,
-                            k_hist_ptr,
-                            v_hist_ptr,
-                            self.d_q_out.as_mut_ptr(),
-                            self.d_r_out.as_mut_ptr(),
-                            k_cache_ptr,
-                            v_cache_ptr,
-                            self.kv_code,
-                            kv_cap_i32,
-                            is_swa_i32,
-                            m_i32,
-                            self.d_step_pos.as_ptr(),
-                            qk_clip,
-                            rel_clip,
-                            log_floor,
-                            log_alpha,
-                            eps,
-                            upd_i32,
-                            st,
-                        )
-                    },
-                    "inkling attn_prep_and_store_graph",
-                )?;
-            } else {
-                hip_check(
-                    unsafe {
-                        inkling_attn_prep_and_store(
-                            self.d_q_raw.as_ptr(),
-                            k_raw_mut as *const f32,
-                            v_raw_mut as *const f32,
-                            self.d_r_raw.as_ptr(),
-                            layer.attn_q_clip.as_f32_ptr(),
-                            layer.attn_rel_clip.as_f32_ptr(),
-                            layer.attn_k_conv.dev_ptr,
-                            layer.attn_v_conv.dev_ptr,
-                            layer.attn_k_conv.dtype_id(),
-                            k_dyn_opt,
-                            v_dyn_opt,
-                            k_hist_ptr,
-                            v_hist_ptr,
-                            self.d_q_out.as_mut_ptr(),
-                            self.d_r_out.as_mut_ptr(),
-                            k_cache_ptr,
-                            v_cache_ptr,
-                            self.kv_code,
-                            kv_cap_i32,
-                            is_swa_i32,
-                            m_i32,
-                            base_pos as i32,
-                            qk_clip,
-                            rel_clip,
-                            log_floor,
-                            log_alpha,
-                            eps,
-                            upd_i32,
-                            st,
-                        )
-                    },
-                    "inkling attn_prep_and_store",
-                )?;
+                InklingDispatchMode::SingleSeqPaged {
+                    base_pos,
+                    d_block_table,
+                    ..
+                } => {
+                    let bt_opt = if is_swa { std::ptr::null() } else { d_block_table };
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store_turbo4_paged(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    self.d_tq_params.as_ptr(),
+                                    k_hist_ptr,
+                                    v_hist_ptr,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_q_proj.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    bt_opt,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    base_pos as i32,
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store_turbo4_paged",
+                        )?;
+                    } else {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store_paged(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    k_hist_ptr,
+                                    v_hist_ptr,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    bt_opt,
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    base_pos as i32,
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store_paged",
+                        )?;
+                    }
+                }
+                InklingDispatchMode::BatchedPaged { .. } => {
+                    let cache_slot_stride = if is_swa {
+                        self.swa_slot_stride_bytes
+                    } else {
+                        0usize
+                    };
+                    let bt_opt = if is_swa {
+                        std::ptr::null()
+                    } else {
+                        self.d_batch_block_tables.as_ptr()
+                    };
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store_turbo4_batched(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    self.d_tq_params.as_ptr(),
+                                    self.kv_conv_hist_all.as_mut_ptr(),
+                                    self.kv_hist_slot_stride_floats,
+                                    k_hist_layer_off,
+                                    v_hist_layer_off,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_q_proj.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    cache_slot_stride,
+                                    bt_opt,
+                                    self.max_pages_per_seq as i32,
+                                    self.d_batch_pos.as_ptr(),
+                                    self.d_batch_slot_ids.as_ptr(),
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store_turbo4_batched",
+                        )?;
+                    } else {
+                        hip_check(
+                            unsafe {
+                                inkling_attn_prep_and_store_batched(
+                                    self.d_q_raw.as_ptr(),
+                                    k_raw_mut as *const f32,
+                                    v_raw_mut as *const f32,
+                                    self.d_r_raw.as_ptr(),
+                                    layer.attn_q_clip.as_f32_ptr(),
+                                    layer.attn_rel_clip.as_f32_ptr(),
+                                    layer.attn_k_conv.dev_ptr,
+                                    layer.attn_v_conv.dev_ptr,
+                                    layer.attn_k_conv.dtype_id(),
+                                    k_dyn_opt,
+                                    v_dyn_opt,
+                                    self.kv_conv_hist_all.as_mut_ptr(),
+                                    self.kv_hist_slot_stride_floats,
+                                    k_hist_layer_off,
+                                    v_hist_layer_off,
+                                    self.d_q_out.as_mut_ptr(),
+                                    self.d_r_out.as_mut_ptr(),
+                                    k_cache_ptr,
+                                    v_cache_ptr,
+                                    cache_slot_stride,
+                                    bt_opt,
+                                    self.max_pages_per_seq as i32,
+                                    self.d_batch_pos.as_ptr(),
+                                    self.d_batch_slot_ids.as_ptr(),
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    m_i32,
+                                    qk_clip,
+                                    rel_clip,
+                                    log_floor,
+                                    log_alpha,
+                                    eps,
+                                    upd_i32,
+                                    st,
+                                )
+                            },
+                            "inkling attn_prep_and_store_batched",
+                        )?;
+                    }
+                }
             }
             if prof {
                 self.profiler
@@ -2083,126 +2881,281 @@ impl InklingTargetExecutor {
 
             // ---- D. Zero-kq_b FlashAttention (SWA & Full, Per-Query Sinks, Fused Gate) ----
             let t_fa = if prof { self.profiler.mark_start(stream) } else { None };
-            if self.kv_code == INKLING_KV_TURBO4 {
-                if let Some(bucket) = graph_bucket {
-                    let fixed_splits = if is_swa {
-                        bucket.swa_splits()
+            match dispatch_mode {
+                InklingDispatchMode::Linear {
+                    base_pos,
+                    graph_bucket,
+                } => {
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        if let Some(bucket) = graph_bucket {
+                            let fixed_splits = if is_swa {
+                                bucket.swa_splits()
+                            } else {
+                                bucket.full_splits(self.kv_code)
+                            };
+                            hip_check(
+                                unsafe {
+                                    inkling_flash_attn_turbo4_graph(
+                                        self.d_q_out.as_ptr(),
+                                        self.d_q_proj.as_ptr(),
+                                        self.d_r_out.as_ptr(),
+                                        layer.attn_rel_bias.as_f32_ptr(),
+                                        self.d_sinks.as_ptr(),
+                                        self.d_gate.as_ptr(),
+                                        k_cache_ptr as *const c_void,
+                                        v_cache_ptr as *const c_void,
+                                        self.d_tq_params.as_ptr(),
+                                        self.d_attn_ctx.as_mut_ptr(),
+                                        self.d_attn_ws.as_mut_void_ptr(),
+                                        self.d_attn_ws.byte_len(),
+                                        kv_cap_i32,
+                                        is_swa_i32,
+                                        swa_window,
+                                        n_extent,
+                                        m_i32,
+                                        self.d_step_pos.as_ptr(),
+                                        fixed_splits,
+                                        st,
+                                    )
+                                },
+                                "inkling flash_attn_turbo4_graph",
+                            )?;
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    inkling_flash_attn_turbo4(
+                                        self.d_q_out.as_ptr(),
+                                        self.d_q_proj.as_ptr(),
+                                        self.d_r_out.as_ptr(),
+                                        layer.attn_rel_bias.as_f32_ptr(),
+                                        self.d_sinks.as_ptr(),
+                                        self.d_gate.as_ptr(),
+                                        k_cache_ptr as *const c_void,
+                                        v_cache_ptr as *const c_void,
+                                        self.d_tq_params.as_ptr(),
+                                        self.d_attn_ctx.as_mut_ptr(),
+                                        self.d_attn_ws.as_mut_void_ptr(),
+                                        self.d_attn_ws.byte_len(),
+                                        kv_cap_i32,
+                                        is_swa_i32,
+                                        swa_window,
+                                        n_extent,
+                                        m_i32,
+                                        base_pos as i32,
+                                        st,
+                                    )
+                                },
+                                "inkling flash_attn_turbo4",
+                            )?;
+                        }
+                    } else if let Some(bucket) = graph_bucket {
+                        let fixed_splits = if is_swa {
+                            bucket.swa_splits()
+                        } else {
+                            bucket.full_splits(self.kv_code)
+                        };
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn_graph(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    self.d_step_pos.as_ptr(),
+                                    fixed_splits,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn_graph",
+                        )?;
                     } else {
-                        bucket.full_splits(self.kv_code)
-                    };
-                    hip_check(
-                        unsafe {
-                            inkling_flash_attn_turbo4_graph(
-                                self.d_q_out.as_ptr(),
-                                self.d_q_proj.as_ptr(),
-                                self.d_r_out.as_ptr(),
-                                layer.attn_rel_bias.as_f32_ptr(),
-                                self.d_sinks.as_ptr(),
-                                self.d_gate.as_ptr(),
-                                k_cache_ptr as *const c_void,
-                                v_cache_ptr as *const c_void,
-                                self.d_tq_params.as_ptr(),
-                                self.d_attn_ctx.as_mut_ptr(),
-                                self.d_attn_ws.as_mut_void_ptr(),
-                                self.d_attn_ws.byte_len(),
-                                kv_cap_i32,
-                                is_swa_i32,
-                                swa_window,
-                                n_extent,
-                                m_i32,
-                                self.d_step_pos.as_ptr(),
-                                fixed_splits,
-                                st,
-                            )
-                        },
-                        "inkling flash_attn_turbo4_graph",
-                    )?;
-                } else {
-                    hip_check(
-                        unsafe {
-                            inkling_flash_attn_turbo4(
-                                self.d_q_out.as_ptr(),
-                                self.d_q_proj.as_ptr(),
-                                self.d_r_out.as_ptr(),
-                                layer.attn_rel_bias.as_f32_ptr(),
-                                self.d_sinks.as_ptr(),
-                                self.d_gate.as_ptr(),
-                                k_cache_ptr as *const c_void,
-                                v_cache_ptr as *const c_void,
-                                self.d_tq_params.as_ptr(),
-                                self.d_attn_ctx.as_mut_ptr(),
-                                self.d_attn_ws.as_mut_void_ptr(),
-                                self.d_attn_ws.byte_len(),
-                                kv_cap_i32,
-                                is_swa_i32,
-                                swa_window,
-                                n_extent,
-                                m_i32,
-                                base_pos as i32,
-                                st,
-                            )
-                        },
-                        "inkling flash_attn_turbo4",
-                    )?;
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    base_pos as i32,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn",
+                        )?;
+                    }
                 }
-            } else if let Some(bucket) = graph_bucket {
-                let fixed_splits = if is_swa {
-                    bucket.swa_splits()
-                } else {
-                    bucket.full_splits(self.kv_code)
-                };
-                hip_check(
-                    unsafe {
-                        inkling_flash_attn_graph(
-                            self.d_q_out.as_ptr(),
-                            self.d_r_out.as_ptr(),
-                            layer.attn_rel_bias.as_f32_ptr(),
-                            self.d_sinks.as_ptr(),
-                            self.d_gate.as_ptr(),
-                            k_cache_ptr as *const c_void,
-                            v_cache_ptr as *const c_void,
-                            self.d_attn_ctx.as_mut_ptr(),
-                            self.d_attn_ws.as_mut_void_ptr(),
-                            self.d_attn_ws.byte_len(),
-                            self.kv_code,
-                            kv_cap_i32,
-                            is_swa_i32,
-                            swa_window,
-                            n_extent,
-                            m_i32,
-                            self.d_step_pos.as_ptr(),
-                            fixed_splits,
-                            st,
-                        )
-                    },
-                    "inkling flash_attn_graph",
-                )?;
-            } else {
-                hip_check(
-                    unsafe {
-                        inkling_flash_attn(
-                            self.d_q_out.as_ptr(),
-                            self.d_r_out.as_ptr(),
-                            layer.attn_rel_bias.as_f32_ptr(),
-                            self.d_sinks.as_ptr(),
-                            self.d_gate.as_ptr(),
-                            k_cache_ptr as *const c_void,
-                            v_cache_ptr as *const c_void,
-                            self.d_attn_ctx.as_mut_ptr(),
-                            self.d_attn_ws.as_mut_void_ptr(),
-                            self.d_attn_ws.byte_len(),
-                            self.kv_code,
-                            kv_cap_i32,
-                            is_swa_i32,
-                            swa_window,
-                            n_extent,
-                            m_i32,
-                            base_pos as i32,
-                            st,
-                        )
-                    },
-                    "inkling flash_attn",
-                )?;
+                InklingDispatchMode::SingleSeqPaged {
+                    base_pos,
+                    d_block_table,
+                    ..
+                } => {
+                    let bt_opt = if is_swa { std::ptr::null() } else { d_block_table };
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn_turbo4_paged(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_q_proj.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    bt_opt,
+                                    self.d_tq_params.as_ptr(),
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    base_pos as i32,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn_turbo4_paged",
+                        )?;
+                    } else {
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn_paged(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    bt_opt,
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    base_pos as i32,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn_paged",
+                        )?;
+                    }
+                }
+                InklingDispatchMode::BatchedPaged {
+                    fixed_swa_splits,
+                    fixed_full_splits,
+                    ..
+                } => {
+                    let fixed_splits = if is_swa {
+                        fixed_swa_splits
+                    } else {
+                        fixed_full_splits
+                    };
+                    let cache_slot_stride = if is_swa {
+                        self.swa_slot_stride_bytes
+                    } else {
+                        0usize
+                    };
+                    let bt_opt = if is_swa {
+                        std::ptr::null()
+                    } else {
+                        self.d_batch_block_tables.as_ptr()
+                    };
+                    if self.kv_code == INKLING_KV_TURBO4 {
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn_turbo4_batched(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_q_proj.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    cache_slot_stride,
+                                    bt_opt,
+                                    self.max_pages_per_seq as i32,
+                                    self.d_batch_pos.as_ptr(),
+                                    self.d_batch_slot_ids.as_ptr(),
+                                    self.d_tq_params.as_ptr(),
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    fixed_splits,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn_turbo4_batched",
+                        )?;
+                    } else {
+                        hip_check(
+                            unsafe {
+                                inkling_flash_attn_batched(
+                                    self.d_q_out.as_ptr(),
+                                    self.d_r_out.as_ptr(),
+                                    layer.attn_rel_bias.as_f32_ptr(),
+                                    self.d_sinks.as_ptr(),
+                                    self.d_gate.as_ptr(),
+                                    k_cache_ptr as *const c_void,
+                                    v_cache_ptr as *const c_void,
+                                    cache_slot_stride,
+                                    bt_opt,
+                                    self.max_pages_per_seq as i32,
+                                    self.d_batch_pos.as_ptr(),
+                                    self.d_batch_slot_ids.as_ptr(),
+                                    self.d_attn_ctx.as_mut_ptr(),
+                                    self.d_attn_ws.as_mut_void_ptr(),
+                                    self.d_attn_ws.byte_len(),
+                                    self.kv_code,
+                                    kv_cap_i32,
+                                    is_swa_i32,
+                                    swa_window,
+                                    n_extent,
+                                    m_i32,
+                                    fixed_splits,
+                                    st,
+                                )
+                            },
+                            "inkling flash_attn_batched",
+                        )?;
+                    }
+                }
             }
             if prof {
                 self.profiler
@@ -2255,10 +3208,11 @@ impl InklingTargetExecutor {
             }
 
             let t_asc = if prof { self.profiler.mark_start(stream) } else { None };
+            let attn_post_layer_off = (2 * slot) * 3 * h;
             let attn_post_hist = unsafe {
                 self.post_conv_hist_all
                     .as_mut_ptr()
-                    .add((2 * slot) * 3 * h)
+                    .add(active_slot * self.post_hist_slot_stride_floats + attn_post_layer_off)
             };
             let add_res_opt = if visit.starts_new_res_block {
                 // Start new residual stream: push `inpSA` (d_cur) into `d_blocks[n_blocks]`,
@@ -2283,25 +3237,50 @@ impl InklingTargetExecutor {
                 self.d_cur.as_ptr()
             };
 
-            hip_check(
-                unsafe {
-                    inkling_sconv_residual(
-                        wo_out_ptr as *const f32,
-                        layer.attn_post_conv.dev_ptr,
-                        layer.attn_post_conv.dtype_id(),
-                        std::ptr::null(),
-                        add_res_opt,
-                        attn_post_hist,
-                        self.d_ffn_inp.as_mut_ptr(),
-                        m_i32,
-                        h_i32,
-                        0,
-                        upd_i32,
-                        st,
-                    )
-                },
-                "inkling attn_post_conv",
-            )?;
+            if matches!(dispatch_mode, InklingDispatchMode::BatchedPaged { .. }) {
+                hip_check(
+                    unsafe {
+                        inkling_sconv_residual_batched(
+                            wo_out_ptr as *const f32,
+                            layer.attn_post_conv.dev_ptr,
+                            layer.attn_post_conv.dtype_id(),
+                            std::ptr::null(),
+                            add_res_opt,
+                            self.post_conv_hist_all.as_mut_ptr(),
+                            self.post_hist_slot_stride_floats,
+                            attn_post_layer_off,
+                            self.d_batch_slot_ids.as_ptr(),
+                            self.d_ffn_inp.as_mut_ptr(),
+                            m_i32,
+                            h_i32,
+                            0,
+                            upd_i32,
+                            st,
+                        )
+                    },
+                    "inkling attn_post_conv batched",
+                )?;
+            } else {
+                hip_check(
+                    unsafe {
+                        inkling_sconv_residual(
+                            wo_out_ptr as *const f32,
+                            layer.attn_post_conv.dev_ptr,
+                            layer.attn_post_conv.dtype_id(),
+                            std::ptr::null(),
+                            add_res_opt,
+                            attn_post_hist,
+                            self.d_ffn_inp.as_mut_ptr(),
+                            m_i32,
+                            h_i32,
+                            0,
+                            upd_i32,
+                            st,
+                        )
+                    },
+                    "inkling attn_post_conv",
+                )?;
+            }
             if prof {
                 self.profiler
                     .mark_end(InklingProfileStage::AttnPostSconv, t_asc, stream);
@@ -2602,30 +3581,56 @@ impl InklingTargetExecutor {
 
             // ---- H. ffn_post_conv + Residual (`d_cur = ffn_inp + sconv(moe_out)`) ----
             let t_fsc = if prof { self.profiler.mark_start(stream) } else { None };
+            let ffn_post_layer_off = (2 * slot + 1) * 3 * h;
             let ffn_post_hist = unsafe {
                 self.post_conv_hist_all
                     .as_mut_ptr()
-                    .add((2 * slot + 1) * 3 * h)
+                    .add(active_slot * self.post_hist_slot_stride_floats + ffn_post_layer_off)
             };
-            hip_check(
-                unsafe {
-                    inkling_sconv_residual(
-                        moe_out_ptr as *const f32,
-                        layer.ffn_post_conv.dev_ptr,
-                        layer.ffn_post_conv.dtype_id(),
-                        std::ptr::null(),
-                        self.d_ffn_inp.as_ptr(),
-                        ffn_post_hist,
-                        self.d_cur.as_mut_ptr(),
-                        m_i32,
-                        h_i32,
-                        0,
-                        upd_i32,
-                        st,
-                    )
-                },
-                "inkling ffn_post_conv",
-            )?;
+            if matches!(dispatch_mode, InklingDispatchMode::BatchedPaged { .. }) {
+                hip_check(
+                    unsafe {
+                        inkling_sconv_residual_batched(
+                            moe_out_ptr as *const f32,
+                            layer.ffn_post_conv.dev_ptr,
+                            layer.ffn_post_conv.dtype_id(),
+                            std::ptr::null(),
+                            self.d_ffn_inp.as_ptr(),
+                            self.post_conv_hist_all.as_mut_ptr(),
+                            self.post_hist_slot_stride_floats,
+                            ffn_post_layer_off,
+                            self.d_batch_slot_ids.as_ptr(),
+                            self.d_cur.as_mut_ptr(),
+                            m_i32,
+                            h_i32,
+                            0,
+                            upd_i32,
+                            st,
+                        )
+                    },
+                    "inkling ffn_post_conv batched",
+                )?;
+            } else {
+                hip_check(
+                    unsafe {
+                        inkling_sconv_residual(
+                            moe_out_ptr as *const f32,
+                            layer.ffn_post_conv.dev_ptr,
+                            layer.ffn_post_conv.dtype_id(),
+                            std::ptr::null(),
+                            self.d_ffn_inp.as_ptr(),
+                            ffn_post_hist,
+                            self.d_cur.as_mut_ptr(),
+                            m_i32,
+                            h_i32,
+                            0,
+                            upd_i32,
+                            st,
+                        )
+                    },
+                    "inkling ffn_post_conv",
+                )?;
+            }
             if prof {
                 self.profiler
                     .mark_end(InklingProfileStage::FfnPostSconv, t_fsc, stream);
@@ -3241,6 +4246,773 @@ impl InklingTargetExecutor {
             )?;
             self.n_past += committed_len;
             Ok(())
+        }
+    }
+
+    /// Commits `committed_len` (`1..=8`) accepted prefix tokens into `slot_id`'s short-conv
+    /// histories (`kv_conv_hist_all` and `post_conv_hist_all`) in 2 batched GPU kernel launches.
+    pub fn commit_verify_linear_slot(
+        &mut self,
+        slot_id: usize,
+        committed_len: usize,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if slot_id >= self.max_slots {
+            return Err(format!(
+                "commit_verify_linear_slot: invalid slot_id {} (max {})",
+                slot_id, self.max_slots
+            ));
+        }
+        if committed_len == 0 || committed_len > MAX_VERIFY_M {
+            return Err(format!(
+                "commit_verify_linear_slot: invalid committed_len {}",
+                committed_len
+            ));
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+            Err("ROCm support not compiled in".to_string())
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let st = stream.raw();
+            let n_streams = (self.n_logical * 2) as i32;
+            let kv_hist_dst = unsafe {
+                self.kv_conv_hist_all
+                    .as_mut_ptr()
+                    .add(slot_id * self.kv_hist_slot_stride_floats)
+            };
+            let post_hist_dst = unsafe {
+                self.post_conv_hist_all
+                    .as_mut_ptr()
+                    .add(slot_id * self.post_hist_slot_stride_floats)
+            };
+            hip_check(
+                unsafe {
+                    inkling_sconv_commit_batched(
+                        kv_hist_dst,
+                        self.kv_conv_raw_verify.as_ptr(),
+                        n_streams,
+                        self.kv_dim as i32,
+                        3 * self.kv_dim,
+                        MAX_VERIFY_M * self.kv_dim,
+                        committed_len as i32,
+                        st,
+                    )
+                },
+                "inkling commit kv sconv_hist (slot)",
+            )?;
+            hip_check(
+                unsafe {
+                    inkling_sconv_commit_batched(
+                        post_hist_dst,
+                        self.post_conv_raw_verify.as_ptr(),
+                        n_streams,
+                        self.embd as i32,
+                        3 * self.embd,
+                        MAX_VERIFY_M * self.embd,
+                        committed_len as i32,
+                        st,
+                    )
+                },
+                "inkling commit post sconv_hist (slot)",
+            )?;
+            Ok(())
+        }
+    }
+
+    /// Prefills one chunk into `slot_id`'s SWA/sconv caches and Paged Full KV pages (`block_table`).
+    /// When `want_logits` is `true`, returns the `[vocab_unpadded]` FP32 logits for the final token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_chunk_paged(
+        &mut self,
+        weights: &InklingWeights,
+        slot_id: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        want_logits: bool,
+        capture_features: bool,
+        stream: &HipStream,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let m = tokens.len();
+        if m == 0 {
+            return Ok(None);
+        }
+        if slot_id >= self.max_slots {
+            return Err(format!(
+                "forward_prefill_chunk_paged: invalid slot_id {} (max {})",
+                slot_id, self.max_slots
+            ));
+        }
+        let end_pos = start_pos + m;
+        let needed_pages = end_pos.div_ceil(KV_PAGE_SIZE);
+        if needed_pages > block_table.len() {
+            return Err(format!(
+                "forward_prefill_chunk_paged: block_table too short ({} < {} pages for end_pos {})",
+                block_table.len(),
+                needed_pages,
+                end_pos
+            ));
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (weights, want_logits, capture_features, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let max_safe_chunk = if self.is_paged_pool {
+                self.swa_kv_cap
+                    .saturating_sub(self.spec.swa_window + 32)
+                    .min(self.prefill_cap)
+                    .max(64)
+            } else {
+                self.prefill_cap
+            };
+            self.upload_single_block_table(block_table, stream)?;
+            let bt_ptr = self.d_batch_block_tables.as_ptr();
+
+            let mut off = 0usize;
+            let mut last_sub_m = 0usize;
+            while off < m {
+                let sub_m = (m - off).min(max_safe_chunk);
+                let is_last = off + sub_m == m;
+                let sub_want_logits = want_logits && is_last;
+                let sub_capture = capture_features && is_last;
+                last_sub_m = sub_m;
+
+                self.profiler.begin_round();
+                self.stage_embeddings_h2d(weights, &tokens[off..off + sub_m], None, stream)?;
+                self.record_forward_body_with_mode(
+                    weights,
+                    sub_m,
+                    InklingDispatchMode::SingleSeqPaged {
+                        slot_id,
+                        base_pos: start_pos + off,
+                        d_block_table: bt_ptr,
+                    },
+                    true,
+                    sub_capture,
+                    sub_want_logits,
+                    false,
+                    stream,
+                )?;
+                if !sub_want_logits && self.profiler.enabled {
+                    stream.sync()?;
+                    self.profiler.finish_round();
+                }
+                off += sub_m;
+            }
+
+            if want_logits {
+                let st = stream.raw();
+                let x_last = if capture_features && last_sub_m > 1 {
+                    unsafe { self.d_final_norm.as_ptr().add((last_sub_m - 1) * self.embd) }
+                } else {
+                    self.d_final_norm.as_ptr()
+                };
+                let t_lm = if self.profiler.enabled {
+                    self.profiler.mark_start(stream)
+                } else {
+                    None
+                };
+                hip_check(
+                    unsafe {
+                        inkling_lm_head_logits(
+                            weights.output_weight.dev_ptr,
+                            weights.output_weight.dtype_id(),
+                            x_last,
+                            self.spec.final_logit_softcap,
+                            self.d_logits.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            1,
+                            self.vocab_unpadded as i32,
+                            self.embd as i32,
+                            st,
+                        )
+                    },
+                    "inkling paged prefill lm_head logits",
+                )?;
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+                self.d_logits.copy_to_host_async(
+                    &mut self.pinned_logits.as_mut_slice()[..self.vocab_unpadded],
+                    stream,
+                )?;
+                stream.sync()?;
+                let logits = self.pinned_logits.as_slice()[..self.vocab_unpadded].to_vec();
+                self.profiler.finish_round();
+                Ok(Some(logits))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Zero-regression `B = 1` paged decode step using a replayable `M = 1` HIP Graph
+    /// (`batched_b1_graph`) reading `d_batch_pos[0]`, `d_batch_slot_ids[0]`, and
+    /// `d_batch_block_tables[0..]`, so the captured graph is invariant to `pos`, `slot_id`,
+    /// and physical page layout!
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_decode_b1_paged(
+        &mut self,
+        weights: &InklingWeights,
+        slot_id: usize,
+        token: u32,
+        pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        repeat_window: &[u32],
+        rng: &mut PhiloxRng,
+        capture_features: bool,
+        stream: &HipStream,
+    ) -> Result<u32, String> {
+        if slot_id >= self.max_slots {
+            return Err(format!(
+                "forward_decode_b1_paged: invalid slot_id {} (max {})",
+                slot_id, self.max_slots
+            ));
+        }
+        if (pos / KV_PAGE_SIZE) >= block_table.len() {
+            return Err(format!(
+                "forward_decode_b1_paged: block_table len {} missing page {} for pos {}",
+                block_table.len(),
+                pos / KV_PAGE_SIZE,
+                pos
+            ));
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (weights, token, sampling, repeat_window, rng, capture_features, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let greedy = sampling.is_fast_gpu_greedy();
+            let use_graph = self.hip_graph_enabled && !self.profiler.enabled;
+            let bucket = InklingDecodeGraphBucket::for_pos(pos);
+            let fixed_swa_splits = bucket.swa_splits();
+            let fixed_full_splits = bucket.full_splits(self.kv_code);
+
+            self.upload_single_block_table(block_table, stream)?;
+            self.stage_batch_embd_and_meta_h2d(
+                weights,
+                &[token],
+                &[pos as i32],
+                &[slot_id as i32],
+                stream,
+            )?;
+
+            if use_graph {
+                let key = InklingDecodeGraphKey {
+                    bucket,
+                    greedy,
+                    capture_features,
+                };
+                let need_capture = match &self.batched_b1_graph {
+                    Some((k, _)) => *k != key,
+                    None => true,
+                };
+                if need_capture {
+                    stream.sync()?;
+                    self.batched_b1_graph = None;
+                    let captured = HipGraphExec::capture(stream, || {
+                        self.record_forward_body_with_mode(
+                            weights,
+                            1,
+                            InklingDispatchMode::BatchedPaged {
+                                fixed_swa_splits,
+                                fixed_full_splits,
+                                is_graph: true,
+                            },
+                            true,
+                            capture_features,
+                            true,
+                            true,
+                            stream,
+                        )?;
+                        let st = stream.raw();
+                        if greedy {
+                            hip_check(
+                                unsafe {
+                                    inkling_lm_head_logits(
+                                        weights.output_weight.dev_ptr,
+                                        weights.output_weight.dtype_id(),
+                                        self.d_final_norm.as_ptr(),
+                                        self.spec.final_logit_softcap,
+                                        std::ptr::null_mut(),
+                                        self.d_argmax_ids.as_mut_ptr(),
+                                        self.d_argmax_vals.as_mut_ptr(),
+                                        self.d_lm_ws.as_mut_void_ptr(),
+                                        1,
+                                        self.vocab_unpadded as i32,
+                                        self.embd as i32,
+                                        st,
+                                    )
+                                },
+                                "inkling b1 paged graph lm_head greedy",
+                            )
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    inkling_lm_head_logits(
+                                        weights.output_weight.dev_ptr,
+                                        weights.output_weight.dtype_id(),
+                                        self.d_final_norm.as_ptr(),
+                                        self.spec.final_logit_softcap,
+                                        self.d_logits.as_mut_ptr(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        1,
+                                        self.vocab_unpadded as i32,
+                                        self.embd as i32,
+                                        st,
+                                    )
+                                },
+                                "inkling b1 paged graph lm_head logits",
+                            )
+                        }
+                    })?;
+                    self.batched_b1_graph = Some((key, captured));
+                }
+                let (_, ref graph_exec) = self.batched_b1_graph.as_ref().unwrap();
+                graph_exec.launch(stream)?;
+            } else {
+                self.profiler.begin_round();
+                self.record_forward_body_with_mode(
+                    weights,
+                    1,
+                    InklingDispatchMode::BatchedPaged {
+                        fixed_swa_splits,
+                        fixed_full_splits,
+                        is_graph: false,
+                    },
+                    true,
+                    capture_features,
+                    true,
+                    true,
+                    stream,
+                )?;
+                let st = stream.raw();
+                let t_lm = if self.profiler.enabled {
+                    self.profiler.mark_start(stream)
+                } else {
+                    None
+                };
+                if greedy {
+                    hip_check(
+                        unsafe {
+                            inkling_lm_head_logits(
+                                weights.output_weight.dev_ptr,
+                                weights.output_weight.dtype_id(),
+                                self.d_final_norm.as_ptr(),
+                                self.spec.final_logit_softcap,
+                                std::ptr::null_mut(),
+                                self.d_argmax_ids.as_mut_ptr(),
+                                self.d_argmax_vals.as_mut_ptr(),
+                                self.d_lm_ws.as_mut_void_ptr(),
+                                1,
+                                self.vocab_unpadded as i32,
+                                self.embd as i32,
+                                st,
+                            )
+                        },
+                        "inkling b1 paged lm_head greedy",
+                    )?;
+                } else {
+                    hip_check(
+                        unsafe {
+                            inkling_lm_head_logits(
+                                weights.output_weight.dev_ptr,
+                                weights.output_weight.dtype_id(),
+                                self.d_final_norm.as_ptr(),
+                                self.spec.final_logit_softcap,
+                                self.d_logits.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                1,
+                                self.vocab_unpadded as i32,
+                                self.embd as i32,
+                                st,
+                            )
+                        },
+                        "inkling b1 paged lm_head logits",
+                    )?;
+                }
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+            }
+
+            let next_tok = if greedy {
+                self.d_argmax_ids
+                    .copy_to_host_async(&mut self.pinned_argmax_ids.as_mut_slice()[..1], stream)?;
+                stream.sync()?;
+                self.pinned_argmax_ids.as_slice()[0]
+            } else {
+                self.d_logits.copy_to_host_async(
+                    &mut self.pinned_logits.as_mut_slice()[..self.vocab_unpadded],
+                    stream,
+                )?;
+                stream.sync()?;
+                let mut logits = self.pinned_logits.as_slice()[..self.vocab_unpadded].to_vec();
+                sample_token_from_logits(&mut logits, sampling, repeat_window, rng)
+            };
+
+            if !use_graph {
+                self.profiler.finish_round();
+            }
+            Ok(next_tok)
+        }
+    }
+
+    /// Rollback-safe `B = 1` speculative verification (`M = 1..=8`) over Paged Full KV and
+    /// `slot_id`'s SWA/sconv state. Follow with `commit_verify_linear_slot(slot_id, accepted, stream)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_verify_linear_paged(
+        &mut self,
+        weights: &InklingWeights,
+        slot_id: usize,
+        tokens: &[u32],
+        base_pos: usize,
+        block_table: &[u32],
+        capture_features: bool,
+        greedy: bool,
+        stream: &HipStream,
+    ) -> Result<InklingVerifyOutput, String> {
+        let m = tokens.len();
+        if m == 0 || m > MAX_VERIFY_M {
+            return Err(format!(
+                "forward_verify_linear_paged: invalid M={} (expected 1..={})",
+                m, MAX_VERIFY_M
+            ));
+        }
+        if slot_id >= self.max_slots {
+            return Err(format!(
+                "forward_verify_linear_paged: invalid slot_id {} (max {})",
+                slot_id, self.max_slots
+            ));
+        }
+        let needed_pages = (base_pos + m).div_ceil(KV_PAGE_SIZE);
+        if needed_pages > block_table.len() {
+            return Err(format!(
+                "forward_verify_linear_paged: block_table len {} < {} pages for pos {}+{}",
+                block_table.len(),
+                needed_pages,
+                base_pos,
+                m
+            ));
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (weights, capture_features, greedy, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            self.profiler.begin_round();
+            self.upload_single_block_table(block_table, stream)?;
+            self.stage_embeddings_h2d(weights, tokens, None, stream)?;
+            let bt_ptr = self.d_batch_block_tables.as_ptr();
+            self.record_forward_body_with_mode(
+                weights,
+                m,
+                InklingDispatchMode::SingleSeqPaged {
+                    slot_id,
+                    base_pos,
+                    d_block_table: bt_ptr,
+                },
+                false,
+                capture_features,
+                true,
+                true,
+                stream,
+            )?;
+
+            let st = stream.raw();
+            let t_lm = if self.profiler.enabled {
+                self.profiler.mark_start(stream)
+            } else {
+                None
+            };
+            let out = if greedy {
+                hip_check(
+                    unsafe {
+                        inkling_lm_head_logits(
+                            weights.output_weight.dev_ptr,
+                            weights.output_weight.dtype_id(),
+                            self.d_final_norm.as_ptr(),
+                            self.spec.final_logit_softcap,
+                            std::ptr::null_mut(),
+                            self.d_argmax_ids.as_mut_ptr(),
+                            self.d_argmax_vals.as_mut_ptr(),
+                            self.d_lm_ws.as_mut_void_ptr(),
+                            m as i32,
+                            self.vocab_unpadded as i32,
+                            self.embd as i32,
+                            st,
+                        )
+                    },
+                    "inkling paged verify lm_head greedy",
+                )?;
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+                self.d_argmax_ids
+                    .copy_to_host_async(&mut self.pinned_argmax_ids.as_mut_slice()[..m], stream)?;
+                stream.sync()?;
+                InklingVerifyOutput::GreedyIds(self.pinned_argmax_ids.as_slice()[..m].to_vec())
+            } else {
+                hip_check(
+                    unsafe {
+                        inkling_lm_head_logits(
+                            weights.output_weight.dev_ptr,
+                            weights.output_weight.dtype_id(),
+                            self.d_final_norm.as_ptr(),
+                            self.spec.final_logit_softcap,
+                            self.d_logits.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            m as i32,
+                            self.vocab_unpadded as i32,
+                            self.embd as i32,
+                            st,
+                        )
+                    },
+                    "inkling paged verify lm_head logits",
+                )?;
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+                let n_logits = m * self.vocab_unpadded;
+                self.d_logits
+                    .copy_to_host_async(&mut self.pinned_logits.as_mut_slice()[..n_logits], stream)?;
+                stream.sync()?;
+                InklingVerifyOutput::FullLogits {
+                    m,
+                    logits: self.pinned_logits.as_slice()[..n_logits].to_vec(),
+                }
+            };
+            self.profiler.finish_round();
+            Ok(out)
+        }
+    }
+
+    /// Batched `B = 1..=8` continuous-batching decode tick across independent sequences.
+    /// Automatically dispatches `B = 1` onto the replayable `batched_b1_graph` fast path!
+    pub fn forward_decode_batched_paged(
+        &mut self,
+        weights: &InklingWeights,
+        items: &[BatchedDecodeItem<'_>],
+        recent_tokens: &[&[u32]],
+        rngs: &mut [&mut PhiloxRng],
+        stream: &HipStream,
+    ) -> Result<Vec<u32>, String> {
+        let b = items.len();
+        if b == 0 || b > MAX_VERIFY_M {
+            return Err(format!(
+                "forward_decode_batched_paged: invalid batch size {} (max {})",
+                b, MAX_VERIFY_M
+            ));
+        }
+        if recent_tokens.len() != b || rngs.len() != b {
+            return Err("forward_decode_batched_paged: recent_tokens/rngs length mismatch".into());
+        }
+        if b == 1 {
+            let item = &items[0];
+            let tok = self.forward_decode_b1_paged(
+                weights,
+                item.slot_id,
+                item.token,
+                item.pos,
+                item.block_table,
+                &item.sampling,
+                recent_tokens[0],
+                rngs[0],
+                false,
+                stream,
+            )?;
+            return Ok(vec![tok]);
+        }
+
+        for (i, item) in items.iter().enumerate() {
+            if item.slot_id >= self.max_slots {
+                return Err(format!(
+                    "forward_decode_batched_paged: item {} invalid slot_id {} (max {})",
+                    i, item.slot_id, self.max_slots
+                ));
+            }
+            if (item.pos / KV_PAGE_SIZE) >= item.block_table.len() {
+                return Err(format!(
+                    "forward_decode_batched_paged: item {} block_table len {} missing page {}",
+                    i,
+                    item.block_table.len(),
+                    item.pos / KV_PAGE_SIZE
+                ));
+            }
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (weights, stream);
+            Err("ROCm support not compiled in".to_string())
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let mut tokens = [0u32; MAX_VERIFY_M];
+            let mut positions = [0i32; MAX_VERIFY_M];
+            let mut slot_ids = [0i32; MAX_VERIFY_M];
+            let mut max_pos = 0usize;
+            let mut all_greedy = true;
+
+            for (i, item) in items.iter().enumerate() {
+                tokens[i] = item.token;
+                positions[i] = item.pos as i32;
+                slot_ids[i] = item.slot_id as i32;
+                if item.pos > max_pos {
+                    max_pos = item.pos;
+                }
+                if !item.sampling.is_fast_gpu_greedy() {
+                    all_greedy = false;
+                }
+            }
+
+            let bucket = InklingDecodeGraphBucket::for_pos(max_pos);
+            let fixed_swa_splits = if max_pos < 256 && b >= 4 {
+                1
+            } else if b >= 4 {
+                bucket.swa_splits().min(2)
+            } else {
+                bucket.swa_splits()
+            };
+            let fixed_full_splits = bucket.full_splits(self.kv_code);
+
+            self.profiler.begin_round();
+            self.upload_batch_block_tables(items, stream)?;
+            self.stage_batch_embd_and_meta_h2d(
+                weights,
+                &tokens[..b],
+                &positions[..b],
+                &slot_ids[..b],
+                stream,
+            )?;
+            self.record_forward_body_with_mode(
+                weights,
+                b,
+                InklingDispatchMode::BatchedPaged {
+                    fixed_swa_splits,
+                    fixed_full_splits,
+                    is_graph: false,
+                },
+                true,
+                false,
+                true,
+                true,
+                stream,
+            )?;
+
+            let st = stream.raw();
+            let t_lm = if self.profiler.enabled {
+                self.profiler.mark_start(stream)
+            } else {
+                None
+            };
+            let out_tokens = if all_greedy {
+                hip_check(
+                    unsafe {
+                        inkling_lm_head_logits(
+                            weights.output_weight.dev_ptr,
+                            weights.output_weight.dtype_id(),
+                            self.d_final_norm.as_ptr(),
+                            self.spec.final_logit_softcap,
+                            std::ptr::null_mut(),
+                            self.d_argmax_ids.as_mut_ptr(),
+                            self.d_argmax_vals.as_mut_ptr(),
+                            self.d_lm_ws.as_mut_void_ptr(),
+                            b as i32,
+                            self.vocab_unpadded as i32,
+                            self.embd as i32,
+                            st,
+                        )
+                    },
+                    "inkling batched lm_head greedy",
+                )?;
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+                self.d_argmax_ids
+                    .copy_to_host_async(&mut self.pinned_argmax_ids.as_mut_slice()[..b], stream)?;
+                stream.sync()?;
+                self.pinned_argmax_ids.as_slice()[..b].to_vec()
+            } else {
+                hip_check(
+                    unsafe {
+                        inkling_lm_head_logits(
+                            weights.output_weight.dev_ptr,
+                            weights.output_weight.dtype_id(),
+                            self.d_final_norm.as_ptr(),
+                            self.spec.final_logit_softcap,
+                            self.d_logits.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            b as i32,
+                            self.vocab_unpadded as i32,
+                            self.embd as i32,
+                            st,
+                        )
+                    },
+                    "inkling batched lm_head logits",
+                )?;
+                if self.profiler.enabled {
+                    self.profiler
+                        .mark_end(InklingProfileStage::LmHead, t_lm, stream);
+                }
+                let n_logits = b * self.vocab_unpadded;
+                self.d_logits
+                    .copy_to_host_async(&mut self.pinned_logits.as_mut_slice()[..n_logits], stream)?;
+                stream.sync()?;
+                let pinned_slice = self.pinned_logits.as_slice();
+                let mut res = Vec::with_capacity(b);
+                let mut scratch = vec![0.0f32; self.vocab_unpadded];
+                for i in 0..b {
+                    let row = &pinned_slice[i * self.vocab_unpadded..(i + 1) * self.vocab_unpadded];
+                    scratch.copy_from_slice(row);
+                    let tok = sample_token_from_logits(
+                        &mut scratch,
+                        &items[i].sampling,
+                        recent_tokens[i],
+                        rngs[i],
+                    );
+                    res.push(tok);
+                }
+                res
+            };
+
+            self.profiler.finish_round();
+            Ok(out_tokens)
         }
     }
 

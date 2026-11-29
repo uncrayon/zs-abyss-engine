@@ -29,7 +29,7 @@ fn next_request_seq() -> u64 {
     NEXT_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn unix_timestamp_secs() -> u64 {
+pub(crate) fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -437,12 +437,12 @@ pub fn run_server_engine<E: ServerEngine>(engine: &mut E, cfg: &ServerConfig) ->
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum HttpReadError {
+pub(crate) enum HttpReadError {
     PayloadTooLarge,
     BadRequest(String),
 }
 
-fn read_full_http_request_with_continue<S: Read + Write>(
+pub(crate) fn read_full_http_request_with_continue<S: Read + Write>(
     sock: &mut S,
     send_continue: bool,
 ) -> Result<String, HttpReadError> {
@@ -1466,7 +1466,7 @@ fn handle_inkling_chat_completions<E: ServerEngine>(
     }
 }
 
-fn resolve_finish_reason(has_tool_calls: bool, stop_reason: ServerStopReason) -> &'static str {
+pub(crate) fn resolve_finish_reason(has_tool_calls: bool, stop_reason: ServerStopReason) -> &'static str {
     if has_tool_calls {
         "tool_calls"
     } else if stop_reason == ServerStopReason::Length {
@@ -1662,7 +1662,7 @@ pub fn split_reasoning_and_tool_calls(text: &str) -> (Option<String>, String, Op
     (parsed.reasoning_content, parsed.content, tool_calls_json)
 }
 
-fn write_openai_error(
+pub(crate) fn write_openai_error(
     out: &mut dyn Write,
     status: u16,
     message: &str,
@@ -1679,12 +1679,13 @@ fn write_openai_error(
     write_json_response(out, status, &body)
 }
 
-fn write_json_response(out: &mut dyn Write, status: u16, body: &str) -> Result<(), String> {
+pub(crate) fn write_json_response(out: &mut dyn Write, status: u16, body: &str) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -1697,7 +1698,7 @@ fn write_json_response(out: &mut dyn Write, status: u16, body: &str) -> Result<(
     out.write_all(resp.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {

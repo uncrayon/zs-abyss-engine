@@ -2499,6 +2499,59 @@ void k_ple_conv_hist_update(
     }
 }
 
+// Fused batched B=1..8 Layer-1 PLE dilated Conv1D + SiLU + residual + in-place per-slot hist shift!
+// grid((hc_dim + 255) / 256, B), block(256)
+__global__ __launch_bounds__(256)
+void k_ple_dilated_conv_add_update_batched(
+    const float* __restrict__ hidden,        // [B, hc_dim]
+    const float* __restrict__ gated,         // [B, hc_dim]
+    const float* __restrict__ norm_in,       // [B, hc_dim]
+    const void* __restrict__ w_conv1d,       // [hc_dim, kern]
+    int conv_w_type,
+    float* __restrict__ conv_hist_pool,      // [max_slots, hist, hc_dim]
+    size_t hist_slot_stride_floats,
+    const int32_t* __restrict__ d_slot_ids,  // [B]
+    float* __restrict__ out_hc,              // [B, hc_dim] (may alias hidden!)
+    int B,
+    int hc_dim,
+    int kern,
+    int dilation,
+    int hist,
+    int update_hist
+) {
+    const int ch = blockIdx.x * 256 + threadIdx.x;
+    const int b  = blockIdx.y;
+    if (b >= B || ch >= hc_dim) return;
+
+    const int slot = d_slot_ids[b];
+    float* conv_hist = conv_hist_pool + size_t(slot) * hist_slot_stride_floats;
+
+    const size_t off = size_t(b) * hc_dim + ch;
+    const float cur_norm = norm_in[off];
+
+    float acc = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        const float wk = load_conv_w_elem(w_conv1d, conv_w_type, size_t(ch) * kern + k);
+        const int p_idx = hist - (kern - 1 - k) * dilation;
+        const float x_val = (p_idx < hist)
+            ? conv_hist[size_t(p_idx) * hc_dim + ch]
+            : cur_norm;
+        acc = fmaf(x_val, wk, acc);
+    }
+    out_hc[off] = hidden[off] + (gated[off] + silu_f32(acc));
+
+    if (update_hist && hist > 0) {
+        float nh[16];
+        for (int i = 0; i < hist - 1; ++i) {
+            nh[i] = conv_hist[size_t(i + 1) * hc_dim + ch];
+        }
+        nh[hist - 1] = cur_norm;
+        for (int i = 0; i < hist; ++i) {
+            conv_hist[size_t(i) * hc_dim + ch] = nh[i];
+        }
+    }
+}
+
 // ============================================================================
 // 3. 36L Gated DeltaNet Kernels (16K/48V/D=128, conv=4, SIGMOID gate!, F32 & FP16 S)
 // ============================================================================
@@ -2601,6 +2654,47 @@ void k_dn_conv1d_commit_batched(
     hist[size_t(0) * conv_dim + c] = nh0;
     hist[size_t(1) * conv_dim + c] = nh1;
     hist[size_t(2) * conv_dim + c] = nh2;
+}
+
+// Batched B=1..8 36L Gated DeltaNet Conv1D + SiLU (1 independent token per seq, per-slot hist!)
+// grid((conv_dim + 255) / 256, B), block(256)
+__global__ __launch_bounds__(256)
+void k_dn_conv1d_batched(
+    const float* __restrict__ qkv_mixed,     // [B, conv_dim]
+    const float* __restrict__ conv_w,        // [conv_dim, 4]
+    float* __restrict__ conv_hist_pool,      // [max_slots, 36, 3, conv_dim]
+    size_t hist_slot_stride_floats,
+    size_t hist_layer_off_floats,
+    const int32_t* __restrict__ d_slot_ids,  // [B]
+    float* __restrict__ conv_out,            // [B, conv_dim]
+    int conv_dim,
+    int B,
+    int update_hist
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int b = blockIdx.y;
+    if (b >= B || c >= conv_dim) return;
+
+    const int slot = d_slot_ids[b];
+    float* conv_hist = conv_hist_pool + size_t(slot) * hist_slot_stride_floats + hist_layer_off_floats;
+
+    const float4 w = *reinterpret_cast<const float4*>(&conv_w[size_t(c) * 4]);
+    const float h0 = conv_hist[size_t(0) * conv_dim + c];
+    const float h1 = conv_hist[size_t(1) * conv_dim + c];
+    const float h2 = conv_hist[size_t(2) * conv_dim + c];
+    const float x  = qkv_mixed[size_t(b) * conv_dim + c];
+
+    float acc = h0 * w.x;
+    acc = fmaf(h1, w.y, acc);
+    acc = fmaf(h2, w.z, acc);
+    acc = fmaf(x,  w.w, acc);
+    conv_out[size_t(b) * conv_dim + c] = silu_f32(acc);
+
+    if (update_hist) {
+        conv_hist[size_t(0) * conv_dim + c] = h1;
+        conv_hist[size_t(1) * conv_dim + c] = h2;
+        conv_hist[size_t(2) * conv_dim + c] = x;
+    }
 }
 
 // Coalesced 128-thread load/store of S[vh, 0..127, col_block..col_block+15] for FP32 or FP16 storage
@@ -2834,6 +2928,135 @@ void k_dn_recurrence_core(
         }
         __syncthreads();
     }
+
+    if constexpr (UPDATE_STATE) {
+        dn_store_state_tile<STATE_F16>(state_vh, col_block, smem.stage, s);
+    }
+}
+
+// Batched B=1..8 36L Gated DeltaNet S-matrix recurrence (1 independent token per seq, per-slot S!)
+// grid(48 v_heads, 8 col_blocks, B), block(128)
+template <bool STATE_F16, bool UPDATE_STATE>
+__global__ __launch_bounds__(128, 4)
+void k_dn_recurrence_batched(
+    const float* __restrict__ conv_out,      // [B, 10240]
+    const float* __restrict__ alpha_raw,     // [B, 48]
+    const float* __restrict__ beta_raw,      // [B, 48]
+    const float* __restrict__ ssm_dt_bias,   // [48]
+    const float* __restrict__ ssm_a,         // [48]
+    void* __restrict__ state_pool,           // [max_slots, 36, 48, 128, 128]
+    size_t state_slot_stride_bytes,
+    size_t state_layer_off_bytes,
+    const int32_t* __restrict__ d_slot_ids,  // [B]
+    float* __restrict__ o_out,               // [B, 6144]
+    int B,
+    float eps
+) {
+    const int vh        = blockIdx.x;
+    const int col_block = blockIdx.y * 16;
+    const int b         = blockIdx.z;
+    if (b >= B) return;
+
+    const int kh    = vh % DN_K_HEADS;
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 5;
+    const int lane  = tid & 31;
+    const int v_sub = lane & 3;
+    const int k_sub = lane >> 2;
+    const int col   = col_block + wave * 4 + v_sub;
+
+    __shared__ union {
+        float stage[128][17];
+        struct {
+            alignas(16) float q[128];
+            alignas(16) float k[128];
+        } qk;
+    } smem;
+    __shared__ float s_v[16];
+    __shared__ float s_decay;
+    __shared__ float s_beta;
+
+    const int slot = d_slot_ids[b];
+    const size_t vh_bytes = size_t(vh) * (DN_HEAD_DIM * DN_HEAD_DIM) * (STATE_F16 ? 2u : 4u);
+    void* state_vh = static_cast<uint8_t*>(state_pool)
+        + size_t(slot) * state_slot_stride_bytes + state_layer_off_bytes + vh_bytes;
+
+    float s[16];
+    dn_load_state_tile<STATE_F16>(state_vh, col_block, smem.stage, s);
+
+    if (wave == 0) {
+        const float eps_sq = eps * eps;
+        const float* qkv_t = conv_out + size_t(b) * DN_QKV_DIM;
+        const float4 q4 = *reinterpret_cast<const float4*>(&qkv_t[kh * 128 + lane * 4]);
+        const float4 k4 = *reinterpret_cast<const float4*>(&qkv_t[2048 + kh * 128 + lane * 4]);
+
+        float q_sq = fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w)));
+        float k_sq = fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w)));
+        q_sq = wave32_sum(q_sq);
+        k_sq = wave32_sum(k_sq);
+
+        const float q_scale = rsqrtf(fmaxf(q_sq, eps_sq)) * DN_INV_SQRT_D;
+        const float k_scale = rsqrtf(fmaxf(k_sq, eps_sq));
+
+        *reinterpret_cast<float4*>(&smem.qk.q[lane * 4]) =
+            make_float4(q4.x * q_scale, q4.y * q_scale, q4.z * q_scale, q4.w * q_scale);
+        *reinterpret_cast<float4*>(&smem.qk.k[lane * 4]) =
+            make_float4(k4.x * k_scale, k4.y * k_scale, k4.z * k_scale, k4.w * k_scale);
+
+        if (lane < 16) {
+            s_v[lane] = qkv_t[4096 + vh * 128 + col_block + lane];
+        }
+        if (lane == 0) {
+            const float a_in = alpha_raw[size_t(b) * DN_V_HEADS + vh] + ssm_dt_bias[vh];
+            const float sp = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
+            s_decay = expf(ssm_a[vh] * sp);
+            s_beta  = sigmoid_f32(beta_raw[size_t(b) * DN_V_HEADS + vh]);
+        }
+    }
+    __syncthreads();
+
+    const float decay = s_decay;
+    const float beta  = s_beta;
+    const float v_val = s_v[wave * 4 + v_sub];
+    const float4* k_ptr4 = reinterpret_cast<const float4*>(&smem.qk.k[k_sub * 16]);
+    const float4* q_ptr4 = reinterpret_cast<const float4*>(&smem.qk.q[k_sub * 16]);
+
+    float sk = 0.0f;
+    {
+        #pragma clang fp reassociate(off)
+        #pragma unroll
+        for (int c4 = 0; c4 < 4; ++c4) {
+            const float4 kv = k_ptr4[c4];
+            const int i = c4 * 4;
+            s[i + 0] *= decay; sk = fmaf(s[i + 0], kv.x, sk);
+            s[i + 1] *= decay; sk = fmaf(s[i + 1], kv.y, sk);
+            s[i + 2] *= decay; sk = fmaf(s[i + 2], kv.z, sk);
+            s[i + 3] *= decay; sk = fmaf(s[i + 3], kv.w, sk);
+        }
+        sk = k8_sum(sk);
+    }
+    const float delta = beta * (v_val - sk);
+
+    float o_acc = 0.0f;
+    {
+        #pragma clang fp reassociate(off)
+        #pragma unroll
+        for (int c4 = 0; c4 < 4; ++c4) {
+            const float4 kv = k_ptr4[c4];
+            const float4 qv = q_ptr4[c4];
+            const int i = c4 * 4;
+            s[i + 0] = fmaf(kv.x, delta, s[i + 0]); o_acc = fmaf(s[i + 0], qv.x, o_acc);
+            s[i + 1] = fmaf(kv.y, delta, s[i + 1]); o_acc = fmaf(s[i + 1], qv.y, o_acc);
+            s[i + 2] = fmaf(kv.z, delta, s[i + 2]); o_acc = fmaf(s[i + 2], qv.z, o_acc);
+            s[i + 3] = fmaf(kv.w, delta, s[i + 3]); o_acc = fmaf(s[i + 3], qv.w, o_acc);
+        }
+        o_acc = k8_sum(o_acc);
+    }
+
+    if (k_sub == 0) {
+        o_out[size_t(b) * DN_VAL_DIM + vh * DN_HEAD_DIM + col] = o_acc;
+    }
+    __syncthreads();
 
     if constexpr (UPDATE_STATE) {
         dn_store_state_tile<STATE_F16>(state_vh, col_block, smem.stage, s);
@@ -3473,9 +3696,24 @@ void k_dn_state_commit_batched(
 // 4. 12L QSA Lightning Indexer (4x Pooled-Block Cache) + Sparse Top-2051 GQA
 // ============================================================================
 
+// Unified Paged KV (page_size = 64 -> 16 pooled indexer blocks / page), 64-bit safe!
+__device__ __forceinline__ size_t qwen4_paged_kv_slot(
+    const int32_t* __restrict__ bt,
+    int logical_pos
+) {
+    return (size_t(bt[logical_pos >> 6]) << 6) + size_t(logical_pos & 63);
+}
+
+__device__ __forceinline__ size_t qwen4_paged_idx_blk(
+    const int32_t* __restrict__ bt,
+    int logical_blk
+) {
+    return (size_t(bt[logical_blk >> 4]) << 4) + size_t(logical_blk & 15);
+}
+
 // Main QSA Q/Gate/K/V prep & cache write (24 Q, 2 KV, D=256, IMRoPE n_rot=64 [11,11,10,0], 1e7)
 // grid(M, 26), block(256)
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(256)
 void k_qsa_main_prep(
     const float* __restrict__ q_full,
@@ -3491,13 +3729,18 @@ void k_qsa_main_prep(
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos_opt,
-    float eps
+    float eps,
+    const int32_t* __restrict__ d_block_tables_opt = nullptr,
+    int max_pages_per_seq = 0
 ) {
-    const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
     const int tok = blockIdx.x;
     const int h   = blockIdx.y; // 0..23 -> Q+Gate, 24..25 -> K+V
     const int tid = threadIdx.x;
     if (tok >= M) return;
+
+    const int q_pos = IS_BATCHED
+        ? d_pos_opt[tok]
+        : (((d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val) + tok);
 
     __shared__ float s_head[QSA_HEAD_DIM];
     __shared__ float s_red[8];
@@ -3527,9 +3770,9 @@ void k_qsa_main_prep(
 
         if (tid < half_rot) {
             const int sec = select_imrope_axis(tid);
-            const float p = (pos_4d != nullptr)
+            const float p = (!IS_BATCHED && pos_4d != nullptr)
                 ? float(pos_4d[tok * 4 + sec])
-                : ((sec < 3) ? float(base_pos + tok) : 0.0f);
+                : ((sec < 3) ? float(q_pos) : 0.0f);
             const float theta = p * powf(1e7f, -(float(2 * tid) * (1.0f / 64.0f)));
             float s, c;
             sincosf(theta, &s, &c);
@@ -3560,9 +3803,9 @@ void k_qsa_main_prep(
 
         if (tid < half_rot) {
             const int sec = select_imrope_axis(tid);
-            const float p = (pos_4d != nullptr)
+            const float p = (!IS_BATCHED && pos_4d != nullptr)
                 ? float(pos_4d[tok * 4 + sec])
-                : ((sec < 3) ? float(base_pos + tok) : 0.0f);
+                : ((sec < 3) ? float(q_pos) : 0.0f);
             const float theta = p * powf(1e7f, -(float(2 * tid) * (1.0f / 64.0f)));
             float s, c;
             sincosf(theta, &s, &c);
@@ -3573,20 +3816,23 @@ void k_qsa_main_prep(
         }
         __syncthreads();
 
-        const int slot = base_pos + tok;
+        const int32_t* bt = IS_PAGED
+            ? (IS_BATCHED ? (d_block_tables_opt + size_t(tok) * max_pages_per_seq) : d_block_tables_opt)
+            : nullptr;
+        const size_t slot = IS_PAGED ? qwen4_paged_kv_slot(bt, q_pos) : size_t(q_pos);
         const float k_val = s_head[tid];
         const float v_val = v_in[src_base + tid];
 
         if constexpr (KV_TYPE == QWEN4_KV_F16) {
             auto* kc = static_cast<uint16_t*>(k_cache);
             auto* vc = static_cast<uint16_t*>(v_cache);
-            const size_t idx = (size_t(slot) * QSA_KV_HEADS + kv_h) * QSA_HEAD_DIM + tid;
+            const size_t idx = (slot * QSA_KV_HEADS + kv_h) * QSA_HEAD_DIM + tid;
             kc[idx] = fp32_to_fp16(k_val);
             vc[idx] = fp32_to_fp16(v_val);
         } else {
             auto* kc = static_cast<block_q8_0*>(k_cache);
             auto* vc = static_cast<block_q8_0*>(v_cache);
-            const size_t blk_idx = (size_t(slot) * QSA_KV_HEADS + kv_h) * 8 + wave;
+            const size_t blk_idx = (slot * QSA_KV_HEADS + kv_h) * 8 + wave;
             const float k_amax = wave32_max(fabsf(k_val));
             const float v_amax = wave32_max(fabsf(v_val));
             const float kd  = k_amax * (1.0f / 127.0f);
@@ -3604,6 +3850,7 @@ void k_qsa_main_prep(
 }
 
 // Indexer Q RMSNorm + IMRoPE (4 heads x 128 dims, n_rot=64): grid(M, 4), block(128)
+template <bool IS_BATCHED = false>
 __global__ __launch_bounds__(128)
 void k_qsa_idx_q_prep(
     const float* __restrict__ q_idx_in,
@@ -3615,11 +3862,14 @@ void k_qsa_idx_q_prep(
     const int32_t* __restrict__ d_pos_opt,
     float eps
 ) {
-    const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
     const int tok = blockIdx.x;
     const int h   = blockIdx.y; // 0..3
     const int tid = threadIdx.x; // 0..127
     if (tok >= M) return;
+
+    const int q_pos = IS_BATCHED
+        ? d_pos_opt[tok]
+        : (((d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val) + tok);
 
     const int lane = tid & 31;
     const int wave = tid >> 5;
@@ -3645,9 +3895,9 @@ void k_qsa_idx_q_prep(
 
     if (tid < half_rot) {
         const int sec = select_imrope_axis(tid);
-        const float p = (pos_4d != nullptr)
+        const float p = (!IS_BATCHED && pos_4d != nullptr)
             ? float(pos_4d[tok * 4 + sec])
-            : ((sec < 3) ? float(base_pos + tok) : 0.0f);
+            : ((sec < 3) ? float(q_pos) : 0.0f);
         const float theta = p * powf(1e7f, -(float(2 * tid) * (1.0f / 64.0f)));
         float s, c;
         sincosf(theta, &s, &c);
@@ -3662,45 +3912,68 @@ void k_qsa_idx_q_prep(
 
 // Emits newly completed 4-token pooled Indexer K blocks:
 //   mean(4 raw keys) -> RMSNorm(idx_k_norm_w) -> IMRoPE at pos 4*b -> F16 or Q8_0 cache!
-// grid(n_new_blocks), block(128)
-template <int IDX_KV_TYPE>
+// Single-seq: grid(n_new_blocks), block(128). Batched: grid(B), block(128).
+template <int IDX_KV_TYPE, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(128)
 void k_qsa_idx_pool_blocks(
-    const float* __restrict__ k_idx_tail,    // [3, 128] FP32
+    const float* __restrict__ k_idx_tail,    // single: [3, 128]; batched: tail_pool
     const float* __restrict__ k_idx_raw_in,  // [M, 128] FP32
     const float* __restrict__ idx_k_norm_w,  // [128] FP32
     void* __restrict__ k_idx_pooled_cache,   // [max_blocks, 128] F16 or Q8_0
     int first_blk,
     int base_pos_val,
     const int32_t* __restrict__ d_pos_opt,
-    float eps
+    float eps,
+    const int32_t* __restrict__ d_block_tables_opt = nullptr,
+    int max_pages_per_seq = 0,
+    const int32_t* __restrict__ d_slot_ids_opt = nullptr,
+    size_t tail_slot_stride_floats = 0,
+    size_t tail_layer_off_floats = 0
 ) {
-    const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
-    int b;
-    if (d_pos_opt != nullptr) {
-        if (((base_pos + 1) & 3) != 0) return;
-        b = base_pos >> 2;
-    } else {
-        b = first_blk + blockIdx.x;
-    }
     const int tid  = threadIdx.x; // 0..127
     const int lane = tid & 31;
     const int wave = tid >> 5;
     constexpr int half_rot = 32;
 
+    int b = 0;
+    float sum = 0.0f;
+    const int32_t* bt = d_block_tables_opt;
+
+    if constexpr (IS_BATCHED) {
+        const int seq   = blockIdx.x;
+        const int q_pos = d_pos_opt[seq];
+        if (((q_pos + 1) & 3) != 0) return;
+        b = q_pos >> 2;
+        if constexpr (IS_PAGED) {
+            bt = d_block_tables_opt + size_t(seq) * max_pages_per_seq;
+        }
+        const int slot = d_slot_ids_opt[seq];
+        const float* seq_tail = k_idx_tail + size_t(slot) * tail_slot_stride_floats + tail_layer_off_floats;
+        sum = seq_tail[size_t(0) * QSA_IDX_DIM + tid]
+            + seq_tail[size_t(1) * QSA_IDX_DIM + tid]
+            + seq_tail[size_t(2) * QSA_IDX_DIM + tid]
+            + k_idx_raw_in[size_t(seq) * QSA_IDX_DIM + tid];
+    } else {
+        const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
+        if (d_pos_opt != nullptr) {
+            if (((base_pos + 1) & 3) != 0) return;
+            b = base_pos >> 2;
+        } else {
+            b = first_blk + blockIdx.x;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int pos = b * 4 + j;
+            const float kv = (pos < base_pos)
+                ? k_idx_tail[size_t(j) * QSA_IDX_DIM + tid]
+                : k_idx_raw_in[size_t(pos - base_pos) * QSA_IDX_DIM + tid];
+            sum += kv;
+        }
+    }
+
     __shared__ float s_k[QSA_IDX_DIM];
     __shared__ float s_red[4];
 
-    // Mean over the 4 raw keys covering positions 4*b + {0, 1, 2, 3}
-    float sum = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int pos = b * 4 + j;
-        const float kv = (pos < base_pos)
-            ? k_idx_tail[size_t(j) * QSA_IDX_DIM + tid]
-            : k_idx_raw_in[size_t(pos - base_pos) * QSA_IDX_DIM + tid];
-        sum += kv;
-    }
     const float mean_v = sum * 0.25f;
 
     float sq = wave32_sum(mean_v * mean_v);
@@ -3730,13 +4003,14 @@ void k_qsa_idx_pool_blocks(
     }
     __syncthreads();
 
+    const size_t phys_blk = IS_PAGED ? qwen4_paged_idx_blk(bt, b) : size_t(b);
     const float val = s_k[tid];
     if constexpr (IDX_KV_TYPE == QWEN4_KV_F16) {
         auto* dst = static_cast<uint16_t*>(k_idx_pooled_cache);
-        dst[size_t(b) * QSA_IDX_DIM + tid] = fp32_to_fp16(val);
+        dst[phys_blk * QSA_IDX_DIM + tid] = fp32_to_fp16(val);
     } else {
         auto* dst = static_cast<block_q8_0*>(k_idx_pooled_cache);
-        const size_t blk_idx = size_t(b) * 4 + wave;
+        const size_t blk_idx = phys_blk * 4 + wave;
         const float amax = wave32_max(fabsf(val));
         const float d    = amax * (1.0f / 127.0f);
         const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -3768,28 +4042,71 @@ void k_qsa_idx_update_tail(
     }
 }
 
+// Batched B=1..8 per-slot partial tail update (1 independent token per seq): grid(B), block(128)
+__global__ __launch_bounds__(128)
+void k_qsa_idx_update_tail_batched(
+    float* __restrict__ k_idx_tail_pool,
+    size_t tail_slot_stride_floats,
+    size_t tail_layer_off_floats,
+    const float* __restrict__ k_idx_raw_in,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_slot_ids,
+    int B
+) {
+    const int seq = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    if (seq >= B) return;
+
+    const int q_pos = d_pos[seq];
+    const int tail_slot = q_pos & 3;
+    if (tail_slot < 3) {
+        const int slot = d_slot_ids[seq];
+        float* seq_tail = k_idx_tail_pool + size_t(slot) * tail_slot_stride_floats + tail_layer_off_floats;
+        seq_tail[size_t(tail_slot) * QSA_IDX_DIM + tid] = k_idx_raw_in[size_t(seq) * QSA_IDX_DIM + tid];
+    }
+}
+
 // Indexer scoring: persistent WG grid loads s_q ONCE and streams all pooled K blocks at ~200 GB/s!
 // grid(min(160, ceil(max_blocks / 8)), ceil(M / M_TILE)), block(256) = 8 waves
-template <int IDX_KV_TYPE, int M_TILE>
+template <int IDX_KV_TYPE, int M_TILE, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(256)
 void k_qsa_idx_score(
     const float* __restrict__ q_idx_rot,
     const void* __restrict__ k_idx_pooled_cache,
-    float* __restrict__ scores, // [M, max_blocks]
+    float* __restrict__ scores, // [M, score_row_stride]
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos_opt,
-    int max_blocks_val,
-    int top_k_blocks
+    int max_blocks_val,         // linear/paged single-seq: max_blocks; batched: score_row_stride!
+    int top_k_blocks,
+    const int32_t* __restrict__ d_block_tables_opt = nullptr,
+    int max_pages_per_seq = 0
 ) {
-    const int base_pos   = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
-    const int max_blocks = (d_pos_opt != nullptr) ? ((base_pos + 1) >> 2) : max_blocks_val;
-    if (d_pos_opt != nullptr && max_blocks <= top_k_blocks) return;
-
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int m0   = blockIdx.y * M_TILE;
+
+    int base_pos = 0;
+    int max_blocks = 0;
+    int score_row_stride = 0;
+    const int32_t* bt = d_block_tables_opt;
+
+    if constexpr (IS_BATCHED) {
+        if (m0 >= M) return;
+        const int q_pos = d_pos_opt[m0];
+        max_blocks = (q_pos + 1) >> 2;
+        if (max_blocks <= top_k_blocks) return;
+        score_row_stride = max_blocks_val;
+        if constexpr (IS_PAGED) {
+            bt = d_block_tables_opt + size_t(m0) * max_pages_per_seq;
+        }
+    } else {
+        base_pos   = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
+        max_blocks = (d_pos_opt != nullptr) ? ((base_pos + 1) >> 2) : max_blocks_val;
+        if (d_pos_opt != nullptr && max_blocks <= top_k_blocks) return;
+        score_row_stride = max_blocks;
+    }
 
     __shared__ alignas(16) float s_q[M_TILE][QSA_IDX_HEADS][QSA_IDX_DIM];
     const int total_q = M_TILE * QSA_IDX_HEADS * QSA_IDX_DIM;
@@ -3813,14 +4130,15 @@ void k_qsa_idx_score(
 
     const int stride = gridDim.x * 8;
     for (int b = blockIdx.x * 8 + wave; b < max_blocks; b += stride) {
+        const size_t pb = IS_PAGED ? qwen4_paged_idx_blk(bt, b) : size_t(b);
         float4 k4;
         if constexpr (IDX_KV_TYPE == QWEN4_KV_F16) {
-            const auto* kp = static_cast<const uint16_t*>(k_idx_pooled_cache) + size_t(b) * QSA_IDX_DIM + lane * 4;
+            const auto* kp = static_cast<const uint16_t*>(k_idx_pooled_cache) + pb * QSA_IDX_DIM + lane * 4;
             const uint64_t raw = *reinterpret_cast<const uint64_t*>(kp);
             const uint16_t* h = reinterpret_cast<const uint16_t*>(&raw);
             k4 = make_float4(fp16_to_f32(h[0]), fp16_to_f32(h[1]), fp16_to_f32(h[2]), fp16_to_f32(h[3]));
         } else {
-            const auto* kb = static_cast<const block_q8_0*>(k_idx_pooled_cache) + size_t(b) * 4 + (lane >> 3);
+            const auto* kb = static_cast<const block_q8_0*>(k_idx_pooled_cache) + pb * 4 + (lane >> 3);
             const int sub = (lane & 7) * 4;
             const float d = fp16_to_f32(kb->d);
             k4 = make_float4(
@@ -3830,7 +4148,7 @@ void k_qsa_idx_score(
         }
 
         if constexpr (M_TILE == 1) {
-            const int n_complete = (base_pos + m0 + 1) >> 2;
+            const int n_complete = IS_BATCHED ? max_blocks : ((base_pos + m0 + 1) >> 2);
             if (b < n_complete) {
                 float sc = 0.0f;
                 #pragma unroll
@@ -3840,7 +4158,7 @@ void k_qsa_idx_score(
                     d = wave32_sum(d);
                     sc += fmaxf(0.0f, d);
                 }
-                if (lane == 0) scores[size_t(m0) * max_blocks + b] = sc;
+                if (lane == 0) scores[size_t(m0) * score_row_stride + b] = sc;
             }
         } else {
             #pragma unroll
@@ -3857,7 +4175,7 @@ void k_qsa_idx_score(
                             d = wave32_sum(d);
                             sc += fmaxf(0.0f, d);
                         }
-                        if (lane == 0) scores[size_t(gm) * max_blocks + b] = sc;
+                        if (lane == 0) scores[size_t(gm) * score_row_stride + b] = sc;
                     }
                 }
             }
@@ -3869,7 +4187,7 @@ void k_qsa_idx_score(
 // Loads k_idx_pooled[64, 128] ONCE into LDS and shares across all 64 query tokens & 4 heads!
 // 16x less DRAM traffic & ~14x higher throughput than scalar k_qsa_idx_score at 250K ctx!
 // grid((max_blocks+63)/64, (M+63)/64), block(256) = 8 waves (4x2 -> 16x32/wave), 22.0 KiB LDS
-template <int IDX_KV_TYPE>
+template <int IDX_KV_TYPE, bool IS_PAGED = false>
 __global__ __launch_bounds__(256, 2)
 void k_qsa_idx_score_wmma(
     const float* __restrict__ q_idx_rot,         // [M, 4, 128]
@@ -3877,7 +4195,8 @@ void k_qsa_idx_score_wmma(
     float* __restrict__ scores,                  // [M, max_blocks]
     int M,
     int base_pos,
-    int max_blocks
+    int max_blocks,
+    const int32_t* __restrict__ d_block_table_opt = nullptr
 ) {
     const int b0 = static_cast<int>(blockIdx.x) * 64;
     const int m0 = static_cast<int>(blockIdx.y) * 64;
@@ -3908,7 +4227,8 @@ void k_qsa_idx_score_wmma(
             const int gb  = b0 + r;
             Half8 kv = {0, 0, 0, 0, 0, 0, 0, 0};
             if (gb < max_blocks) {
-                kv = *reinterpret_cast<const Half8*>(kf + size_t(gb) * QSA_IDX_DIM + c8);
+                const size_t pb = IS_PAGED ? qwen4_paged_idx_blk(d_block_table_opt, gb) : size_t(gb);
+                kv = *reinterpret_cast<const Half8*>(kf + pb * QSA_IDX_DIM + c8);
             }
             *reinterpret_cast<Half8*>(&s_K[r][c8]) = kv;
         }
@@ -3918,7 +4238,8 @@ void k_qsa_idx_score_wmma(
         const int blk = tid & 3;  // 0..3 -> 256 blocks total, 1 block/thread!
         const int gb  = b0 + r;
         if (gb < max_blocks) {
-            const block_q8_0& kb = kq[size_t(gb) * 4 + blk];
+            const size_t pb = IS_PAGED ? qwen4_paged_idx_blk(d_block_table_opt, gb) : size_t(gb);
+            const block_q8_0& kb = kq[pb * 4 + blk];
             uint16_t dh;
             __builtin_memcpy(&dh, &kb.d, 2);
             const _Float16 d = bits_to_f16(dh);
@@ -4004,9 +4325,10 @@ void k_qsa_idx_score_wmma(
 
 // Exact 4-pass MSB Radix-Histogram Top-K over non-negative scores (deterministic ascending block IDs!)
 // grid(M), block(256)
+template <bool IS_BATCHED = false>
 __global__ __launch_bounds__(256)
 void k_qsa_idx_radix_topk(
-    const float* __restrict__ scores, // [M, max_blocks]
+    const float* __restrict__ scores, // [M, score_row_stride]
     int32_t* __restrict__ out_selected_blocks, // [M, top_k_blocks]
     int32_t* __restrict__ out_n_selected,      // [M]
     int base_pos_val,
@@ -4014,14 +4336,22 @@ void k_qsa_idx_radix_topk(
     int max_blocks_val,
     int top_k_blocks
 ) {
-    const int base_pos   = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
-    const int max_blocks = (d_pos_opt != nullptr) ? ((base_pos + 1) >> 2) : max_blocks_val;
     const int m    = blockIdx.x;
     const int tid  = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
 
-    const int n_complete = (base_pos + m + 1) >> 2;
+    int n_complete = 0;
+    int score_row_stride = 0;
+    if constexpr (IS_BATCHED) {
+        const int q_pos = d_pos_opt[m];
+        n_complete = (q_pos + 1) >> 2;
+        score_row_stride = max_blocks_val;
+    } else {
+        const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
+        n_complete = (base_pos + m + 1) >> 2;
+        score_row_stride = (d_pos_opt != nullptr) ? ((base_pos + 1) >> 2) : max_blocks_val;
+    }
     int32_t* dst = out_selected_blocks + size_t(m) * top_k_blocks;
 
     // Fast path: all complete blocks fit inside budget
@@ -4035,7 +4365,7 @@ void k_qsa_idx_radix_topk(
 
     if (tid == 0) out_n_selected[m] = top_k_blocks;
 
-    const float* row = scores + size_t(m) * max_blocks;
+    const float* row = scores + size_t(m) * score_row_stride;
 
     __shared__ int32_t  s_hist[8][256]; // 8 sub-histograms (1 per wave) -> minimal LDS atomic contention!
     __shared__ uint32_t s_chosen;
@@ -4210,7 +4540,7 @@ __device__ __forceinline__ float load_kv_elem_256(
     }
 }
 
-template <int KV_TYPE, bool SPARSE, bool SINGLE_SPLIT>
+template <int KV_TYPE, bool SPARSE, bool SINGLE_SPLIT, bool IS_PAGED = false, bool IS_BATCHED = false>
 __global__ __launch_bounds__(384, 2)
 void k_qsa_gqa_splitk(
     const float* __restrict__ q_rot,              // [M, 24, 256]
@@ -4226,9 +4556,10 @@ void k_qsa_gqa_splitk(
     int base_pos_val,
     const int32_t* __restrict__ d_pos_opt,
     int top_k_blocks,
-    int n_splits
+    int n_splits,
+    const int32_t* __restrict__ d_block_tables_opt = nullptr,
+    int max_pages_per_seq = 0
 ) {
-    const int base_pos = (d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val;
     const int m     = blockIdx.x;
     const int kv_h  = blockIdx.y; // 0..1
     const int split = blockIdx.z; // 0..n_splits-1
@@ -4238,7 +4569,9 @@ void k_qsa_gqa_splitk(
     const int lane  = tid & 31;    // 0..31 (8 dims/lane -> 256 dims!)
     const int q_h   = kv_h * QSA_GQA_RATIO + q_loc;
 
-    const int q_pos       = base_pos + m;
+    const int q_pos       = IS_BATCHED
+        ? d_pos_opt[m]
+        : (((d_pos_opt != nullptr) ? *d_pos_opt : base_pos_val) + m);
     const int n_comp_all  = (q_pos + 1) >> 2;
     const int tail_start  = n_comp_all * 4;
     const int tail_len    = (q_pos + 1) & 3;
@@ -4263,6 +4596,9 @@ void k_qsa_gqa_splitk(
     __shared__ int32_t s_pos[8];
 
     const int32_t* sel_row = SPARSE ? (selected_blocks + size_t(m) * top_k_blocks) : nullptr;
+    const int32_t* bt = IS_PAGED
+        ? (IS_BATCHED ? (d_block_tables_opt + size_t(m) * max_pages_per_seq) : d_block_tables_opt)
+        : nullptr;
 
     for (int it0 = item_start; it0 < item_end; it0 += 8) {
         const int n_cur = min(8, item_end - it0);
@@ -4274,6 +4610,9 @@ void k_qsa_gqa_splitk(
                 tok_pos = blk_id * 4 + (it & 3);
             } else {
                 tok_pos = tail_start + (it - n_blks * 4);
+            }
+            if constexpr (IS_PAGED) {
+                tok_pos = (bt[tok_pos >> 6] << 6) + (tok_pos & 63);
             }
             s_pos[tid] = tok_pos;
         }
@@ -4389,13 +4728,14 @@ void k_qsa_splitk_reduce(
 }
 
 // Fast Tiled WMMA Dense Causal Flash Attention Prefill (24Q / 2KV / D=256) for M >= 16 dense
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __device__ __forceinline__ void load_qsa_kv_tile_256(
     const void* __restrict__ cache,
     int kv_h,
     int kv_start,
     int kv_end,
-    _Float16 s_kv[32][264]
+    _Float16 s_kv[32][264],
+    const int32_t* __restrict__ d_block_table_opt = nullptr
 ) {
     const int tid = threadIdx.x;
     if constexpr (KV_TYPE == QWEN4_KV_F16) {
@@ -4408,7 +4748,8 @@ __device__ __forceinline__ void load_qsa_kv_tile_256(
             const int kv_pos = kv_start + r;
             Half8 v = {0, 0, 0, 0, 0, 0, 0, 0};
             if (kv_pos < kv_end) {
-                v = *reinterpret_cast<const Half8*>(&c_f16[(size_t(kv_pos) * QSA_KV_HEADS + kv_h) * QSA_HEAD_DIM + c8]);
+                const size_t phys = IS_PAGED ? qwen4_paged_kv_slot(d_block_table_opt, kv_pos) : size_t(kv_pos);
+                v = *reinterpret_cast<const Half8*>(&c_f16[(phys * QSA_KV_HEADS + kv_h) * QSA_HEAD_DIM + c8]);
             }
             *reinterpret_cast<Half8*>(&s_kv[r][c8]) = v;
         }
@@ -4421,7 +4762,8 @@ __device__ __forceinline__ void load_qsa_kv_tile_256(
             const int blk    = idx & 7;
             const int kv_pos = kv_start + r;
             if (kv_pos < kv_end) {
-                const block_q8_0& wb = c_q8[(size_t(kv_pos) * QSA_KV_HEADS + kv_h) * 8 + blk];
+                const size_t phys = IS_PAGED ? qwen4_paged_kv_slot(d_block_table_opt, kv_pos) : size_t(kv_pos);
+                const block_q8_0& wb = c_q8[(phys * QSA_KV_HEADS + kv_h) * 8 + blk];
                 const _Float16 d = bits_to_f16(wb.d);
                 int32_t raw_q[8];
                 __builtin_memcpy(raw_q, wb.qs, 32);
@@ -4442,7 +4784,7 @@ __device__ __forceinline__ void load_qsa_kv_tile_256(
     }
 }
 
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __global__ __launch_bounds__(128, 2)
 void k_qsa_dense_prefill_wmma(
     const float* __restrict__ q_rot,
@@ -4451,7 +4793,8 @@ void k_qsa_dense_prefill_wmma(
     const void* __restrict__ v_cache,
     float* __restrict__ attn_out,
     int T,
-    int base_pos
+    int base_pos,
+    const int32_t* __restrict__ d_block_table_opt = nullptr
 ) {
     const int q_start = blockIdx.x * 32;
     const int q_head  = blockIdx.y;
@@ -4510,7 +4853,7 @@ void k_qsa_dense_prefill_wmma(
     const int min_q_pos     = base_pos + q_start;
 
     for (int kv_start = 0; kv_start < total_kv_end; kv_start += 32) {
-        load_qsa_kv_tile_256<KV_TYPE>(k_cache, kv_h, kv_start, total_kv_end, s_kv);
+        load_qsa_kv_tile_256<KV_TYPE, IS_PAGED>(k_cache, kv_h, kv_start, total_kv_end, s_kv, d_block_table_opt);
         __syncthreads();
 
         Float8 s0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -4569,7 +4912,7 @@ void k_qsa_dense_prefill_wmma(
             }
         }
 
-        load_qsa_kv_tile_256<KV_TYPE>(v_cache, kv_h, kv_start, total_kv_end, s_kv);
+        load_qsa_kv_tile_256<KV_TYPE, IS_PAGED>(v_cache, kv_h, kv_start, total_kv_end, s_kv, d_block_table_opt);
         __syncthreads();
 
         if (wave_d == 1) {
@@ -4685,7 +5028,7 @@ __device__ __forceinline__ void load_qsa_kv_tile_256_indexed(
 // Treats the 12 Q heads sharing 1 KV head as rows 0..11 of a 16x256 WMMA matrix!
 // 4 waves split D=256 (64 dims/wave -> 4 Q_reg + 4 O_reg -> 0 spills!), 21.2 KiB LDS -> 3 WGs/CU!
 // grid(M, 2 kv_heads), block(128)
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __global__ __launch_bounds__(128, 3)
 void k_qsa_sparse_prefill_gqa12_wmma(
     const float* __restrict__ q_rot,             // [M, 24, 256]
@@ -4696,7 +5039,8 @@ void k_qsa_sparse_prefill_gqa12_wmma(
     const int32_t* __restrict__ n_selected,      // [M]
     float* __restrict__ attn_out,                // [M, 24, 256]
     int base_pos,
-    int top_k_blocks
+    int top_k_blocks,
+    const int32_t* __restrict__ d_block_table_opt = nullptr
 ) {
     const int m    = static_cast<int>(blockIdx.x);
     const int kv_h = static_cast<int>(blockIdx.y); // 0..1
@@ -4768,9 +5112,13 @@ void k_qsa_sparse_prefill_gqa12_wmma(
         if (tid < 32) {
             if (tid < n_cur) {
                 const int it = it0 + tid;
-                s_pos[tid] = (it < n_blks * 4)
+                int tp = (it < n_blks * 4)
                     ? (sel_row[it >> 2] * 4 + (it & 3))
                     : (tail_start + (it - n_blks * 4));
+                if constexpr (IS_PAGED) {
+                    tp = (d_block_table_opt[tp >> 6] << 6) + (tp & 63);
+                }
+                s_pos[tid] = tp;
             } else {
                 s_pos[tid] = 0;
             }
@@ -5771,7 +6119,7 @@ int qwen4_qsa_prep_and_store(
             return static_cast<int>(hipErrorInvalidValue);
         }
         // 1. Indexer Q norm + IMRoPE
-        hipLaunchKernelGGL(k_qsa_idx_q_prep, dim3(M, QSA_IDX_HEADS), dim3(128), 0, st,
+        hipLaunchKernelGGL((k_qsa_idx_q_prep<false>), dim3(M, QSA_IDX_HEADS), dim3(128), 0, st,
             q_idx_in, idx_q_norm_w, pos_4d, q_idx_rot_out, M, base_pos, nullptr, eps);
         rc = static_cast<int>(hipGetLastError());
         if (rc != 0) return rc;
@@ -5867,7 +6215,7 @@ int qwen4_qsa_indexer_topk(
                 if (rc != 0) return rc;
             }
 
-            hipLaunchKernelGGL(k_qsa_idx_radix_topk, dim3(m_cur), dim3(256), 0, st,
+            hipLaunchKernelGGL((k_qsa_idx_radix_topk<false>), dim3(m_cur), dim3(256), 0, st,
                 static_cast<const float*>(workspace), sel_slice, nsel_slice,
                 slice_base_pos, nullptr, slice_max_blocks, top_k_blocks);
             int rc = static_cast<int>(hipGetLastError());
@@ -5907,7 +6255,7 @@ int qwen4_qsa_indexer_topk(
         if (rc != 0) return rc;
     }
 
-    hipLaunchKernelGGL(k_qsa_idx_radix_topk, dim3(M), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_qsa_idx_radix_topk<false>), dim3(M), dim3(256), 0, st,
         static_cast<const float*>(workspace), out_selected_blocks, out_n_selected,
         base_pos, nullptr, max_blocks, top_k_blocks);
     return static_cast<int>(hipGetLastError());
@@ -6109,7 +6457,7 @@ int qwen4_qsa_prep_and_store_graph(
             return static_cast<int>(hipErrorInvalidValue);
         }
         // 1. Indexer Q norm + IMRoPE (M=1 fixed)
-        hipLaunchKernelGGL(k_qsa_idx_q_prep, dim3(1, QSA_IDX_HEADS), dim3(128), 0, st,
+        hipLaunchKernelGGL((k_qsa_idx_q_prep<false>), dim3(1, QSA_IDX_HEADS), dim3(128), 0, st,
             q_idx_in, idx_q_norm_w, pos_4d, q_idx_rot_out, 1, 0, d_pos, eps);
         rc = static_cast<int>(hipGetLastError());
         if (rc != 0) return rc;
@@ -6167,7 +6515,7 @@ int qwen4_qsa_indexer_topk_graph(
     int rc = static_cast<int>(hipGetLastError());
     if (rc != 0) return rc;
 
-    hipLaunchKernelGGL(k_qsa_idx_radix_topk, dim3(1), dim3(256), 0, st,
+    hipLaunchKernelGGL((k_qsa_idx_radix_topk<false>), dim3(1), dim3(256), 0, st,
         scores, out_selected_blocks, out_n_selected, 0, d_pos, 0, top_k_blocks);
     return static_cast<int>(hipGetLastError());
 }
@@ -6267,6 +6615,693 @@ int qwen4_qsa_sparse_attn_graph(
     hipLaunchKernelGGL(k_qsa_splitk_reduce, dim3(1, QSA_Q_HEADS), dim3(256), 0, st,
         partial_o, partial_m, partial_l, gate_opt, attn_out, fixed_n_splits);
     return static_cast<int>(hipGetLastError());
+}
+
+// ============================================================================
+// 6. Paged KV (page_size=64 -> 16 pooled indexer blocks/page) & Batched B<=8 C ABIs
+// ============================================================================
+
+int qwen4_ple_forward_batched(
+    const float* hidden,
+    const float* ple_emb,
+    const void* w_ple_key,
+    int key_type,
+    const void* w_ple_value,
+    int val_type,
+    const float* w_norm_key,
+    const float* w_norm_query,
+    const float* w_norm_conv,
+    const void* w_conv1d,
+    int conv_w_type,
+    float* conv_hist_pool,
+    size_t hist_slot_stride_floats,
+    const int32_t* d_slot_ids,
+    float* out_hc,
+    void* workspace,
+    int B,
+    int hc,
+    int n_embd,
+    int kern,
+    int dilation,
+    float eps,
+    int update_hist,
+    qwen4_stream_t stream
+) {
+    if (!hidden || !ple_emb || !w_ple_key || !w_ple_value ||
+        !w_norm_key || !w_norm_query || !w_norm_conv || !w_conv1d ||
+        !conv_hist_pool || !d_slot_ids || !out_hc || !workspace ||
+        B <= 0 || B > 8 || hc <= 0 || n_embd <= 0 || kern <= 0 || kern > 8 || dilation <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (conv_w_type != QWEN4_TYPE_F32 && conv_w_type != QWEN4_TYPE_F16 && conv_w_type != QWEN4_TYPE_BF16) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int hist = (kern - 1) * dilation;
+    if (hist > 16) return static_cast<int>(hipErrorInvalidValue);
+
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const int hc_dim = hc * n_embd;
+
+    const size_t s_key   = align_up_256(size_t(B) * hc_dim * sizeof(float));
+    const size_t s_val   = align_up_256(size_t(B) * n_embd * sizeof(float));
+    const size_t s_gated = align_up_256(size_t(B) * hc_dim * sizeof(float));
+    auto* base  = static_cast<uint8_t*>(workspace);
+    auto* key   = reinterpret_cast<float*>(base);
+    auto* val   = reinterpret_cast<float*>(base + s_key);
+    auto* gated = reinterpret_cast<float*>(base + s_key + s_val);
+    auto* norm  = reinterpret_cast<float*>(base + s_key + s_val + s_gated);
+
+    int rc = ops_gemm_f32(w_ple_key, key_type, ple_emb, key, B, hc_dim, n_embd, 0, stream);
+    if (rc != 0) return rc;
+    rc = ops_gemm_f32(w_ple_value, val_type, ple_emb, val, B, n_embd, n_embd, 0, stream);
+    if (rc != 0) return rc;
+
+    hipLaunchKernelGGL(k_ple_gate_and_norm, dim3(B, hc), dim3(256), 0, st,
+        hidden, key, val, w_norm_key, w_norm_query, w_norm_conv, gated, norm, hc, n_embd, eps);
+    rc = static_cast<int>(hipGetLastError());
+    if (rc != 0) return rc;
+
+    hipLaunchKernelGGL(k_ple_dilated_conv_add_update_batched, dim3((hc_dim + 255) / 256, B), dim3(256), 0, st,
+        hidden, gated, norm, w_conv1d, conv_w_type, conv_hist_pool, hist_slot_stride_floats,
+        d_slot_ids, out_hc, B, hc_dim, kern, dilation, hist, update_hist ? 1 : 0);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4_deltanet_conv1d_batched(
+    const float* qkv_mixed,
+    const float* conv_w,
+    float* conv_hist_pool,
+    size_t hist_slot_stride_floats,
+    size_t hist_layer_off_floats,
+    const int32_t* d_slot_ids,
+    float* conv_out,
+    int conv_dim,
+    int B,
+    int update_hist,
+    qwen4_stream_t stream
+) {
+    if (!qkv_mixed || !conv_w || !conv_hist_pool || !d_slot_ids || !conv_out ||
+        conv_dim <= 0 || B <= 0 || B > 8) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_dn_conv1d_batched, dim3((conv_dim + 255) / 256, B), dim3(256), 0, st,
+        qkv_mixed, conv_w, conv_hist_pool, hist_slot_stride_floats, hist_layer_off_floats,
+        d_slot_ids, conv_out, conv_dim, B, update_hist ? 1 : 0);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4_deltanet_decode_batched(
+    const float* conv_out,
+    const float* z_gate,
+    const float* alpha_raw,
+    const float* beta_raw,
+    const float* ssm_dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    void* state_pool,
+    size_t state_slot_stride_bytes,
+    size_t state_layer_off_bytes,
+    const int32_t* d_slot_ids,
+    int state_is_f16,
+    float* core_out,
+    int B,
+    float eps,
+    int update_state,
+    qwen4_stream_t stream
+) {
+    if (!conv_out || !alpha_raw || !beta_raw || !ssm_dt_bias || !ssm_a ||
+        !state_pool || !d_slot_ids || !core_out || B <= 0 || B > 8) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (z_gate != nullptr && ssm_norm_w == nullptr) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    dim3 grid(DN_V_HEADS, 8, B);
+    if (state_is_f16) {
+        if (update_state) {
+            hipLaunchKernelGGL((k_dn_recurrence_batched<true, true>), grid, dim3(128), 0, st,
+                conv_out, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, state_pool,
+                state_slot_stride_bytes, state_layer_off_bytes, d_slot_ids, core_out, B, eps);
+        } else {
+            hipLaunchKernelGGL((k_dn_recurrence_batched<true, false>), grid, dim3(128), 0, st,
+                conv_out, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, state_pool,
+                state_slot_stride_bytes, state_layer_off_bytes, d_slot_ids, core_out, B, eps);
+        }
+    } else {
+        if (update_state) {
+            hipLaunchKernelGGL((k_dn_recurrence_batched<false, true>), grid, dim3(128), 0, st,
+                conv_out, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, state_pool,
+                state_slot_stride_bytes, state_layer_off_bytes, d_slot_ids, core_out, B, eps);
+        } else {
+            hipLaunchKernelGGL((k_dn_recurrence_batched<false, false>), grid, dim3(128), 0, st,
+                conv_out, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, state_pool,
+                state_slot_stride_bytes, state_layer_off_bytes, d_slot_ids, core_out, B, eps);
+        }
+    }
+    int rc = static_cast<int>(hipGetLastError());
+    if (rc != 0) return rc;
+
+    if (z_gate != nullptr) {
+        hipLaunchKernelGGL(k_dn_ssm_norm_sigmoid_inplace, dim3(DN_V_HEADS, (B + 3) / 4), dim3(128), 0, st,
+            core_out, z_gate, ssm_norm_w, B, eps);
+        rc = static_cast<int>(hipGetLastError());
+    }
+    return rc;
+}
+
+int qwen4_qsa_prep_and_store_paged(
+    const float* q_full,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* pos_4d,
+    float* q_rot_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_table,
+    const float* q_idx_in,
+    const float* k_idx_raw_in,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* q_idx_rot_out,
+    void* k_idx_pooled_cache,
+    float* k_idx_tail,
+    int kv_type,
+    int idx_kv_type,
+    int M,
+    int base_pos,
+    float eps,
+    int update_tail,
+    qwen4_stream_t stream
+) {
+    if (!d_block_table) {
+        return qwen4_qsa_prep_and_store(
+            q_full, k_in, v_in, q_norm_w, k_norm_w, pos_4d, q_rot_out, gate_out, k_cache, v_cache,
+            q_idx_in, k_idx_raw_in, idx_q_norm_w, idx_k_norm_w, q_idx_rot_out, k_idx_pooled_cache,
+            k_idx_tail, kv_type, idx_kv_type, M, base_pos, eps, update_tail, stream);
+    }
+    if (M <= 0 || base_pos < 0 || (!q_full && !q_idx_in)) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    int rc = 0;
+
+    if (q_full != nullptr) {
+        if (!k_in || !v_in || !q_norm_w || !k_norm_w ||
+            !q_rot_out || !gate_out || !k_cache || !v_cache) {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        dim3 main_grid(M, QSA_Q_HEADS + QSA_KV_HEADS);
+        if (kv_type == QWEN4_KV_F16) {
+            hipLaunchKernelGGL((k_qsa_main_prep<QWEN4_KV_F16, true, false>), main_grid, dim3(256), 0, st,
+                q_full, k_in, v_in, q_norm_w, k_norm_w, pos_4d,
+                q_rot_out, gate_out, k_cache, v_cache, M, base_pos, nullptr, eps, d_block_table, 0);
+        } else if (kv_type == QWEN4_KV_Q8_0) {
+            hipLaunchKernelGGL((k_qsa_main_prep<QWEN4_KV_Q8_0, true, false>), main_grid, dim3(256), 0, st,
+                q_full, k_in, v_in, q_norm_w, k_norm_w, pos_4d,
+                q_rot_out, gate_out, k_cache, v_cache, M, base_pos, nullptr, eps, d_block_table, 0);
+        } else {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+    }
+
+    if (q_idx_in != nullptr) {
+        if (!k_idx_raw_in || !idx_q_norm_w || !idx_k_norm_w || !q_idx_rot_out ||
+            !k_idx_pooled_cache || !k_idx_tail) {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        hipLaunchKernelGGL((k_qsa_idx_q_prep<false>), dim3(M, QSA_IDX_HEADS), dim3(128), 0, st,
+            q_idx_in, idx_q_norm_w, pos_4d, q_idx_rot_out, M, base_pos, nullptr, eps);
+        rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+
+        const int first_blk = base_pos >> 2;
+        const int end_blk   = (base_pos + M) >> 2;
+        const int n_new_blk = end_blk - first_blk;
+        if (n_new_blk > 0) {
+            if (idx_kv_type == QWEN4_KV_F16) {
+                hipLaunchKernelGGL((k_qsa_idx_pool_blocks<QWEN4_KV_F16, true, false>), dim3(n_new_blk), dim3(128), 0, st,
+                    k_idx_tail, k_idx_raw_in, idx_k_norm_w, k_idx_pooled_cache,
+                    first_blk, base_pos, nullptr, eps, d_block_table, 0, nullptr, 0, 0);
+            } else if (idx_kv_type == QWEN4_KV_Q8_0) {
+                hipLaunchKernelGGL((k_qsa_idx_pool_blocks<QWEN4_KV_Q8_0, true, false>), dim3(n_new_blk), dim3(128), 0, st,
+                    k_idx_tail, k_idx_raw_in, idx_k_norm_w, k_idx_pooled_cache,
+                    first_blk, base_pos, nullptr, eps, d_block_table, 0, nullptr, 0, 0);
+            } else {
+                return static_cast<int>(hipErrorInvalidValue);
+            }
+            rc = static_cast<int>(hipGetLastError());
+            if (rc != 0) return rc;
+        }
+
+        if (update_tail) {
+            hipLaunchKernelGGL(k_qsa_idx_update_tail, dim3(1), dim3(128), 0, st,
+                k_idx_tail, k_idx_raw_in, base_pos, nullptr, M);
+            rc = static_cast<int>(hipGetLastError());
+        }
+    }
+    return rc;
+}
+
+int qwen4_qsa_prep_and_store_batched(
+    const float* q_full,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_rot_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_tables,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    const int32_t* d_slot_ids,
+    const float* q_idx_in,
+    const float* k_idx_raw_in,
+    const float* idx_q_norm_w,
+    const float* idx_k_norm_w,
+    float* q_idx_rot_out,
+    void* k_idx_pooled_cache,
+    float* k_idx_tail_pool,
+    size_t tail_slot_stride_floats,
+    size_t tail_layer_off_floats,
+    int kv_type,
+    int idx_kv_type,
+    int B,
+    float eps,
+    int update_tail,
+    qwen4_stream_t stream
+) {
+    if (!d_block_tables || !d_pos || !d_slot_ids || B <= 0 || B > 8 || max_pages_per_seq <= 0 ||
+        (!q_full && !q_idx_in)) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    int rc = 0;
+
+    if (q_full != nullptr) {
+        if (!k_in || !v_in || !q_norm_w || !k_norm_w ||
+            !q_rot_out || !gate_out || !k_cache || !v_cache) {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        dim3 main_grid(B, QSA_Q_HEADS + QSA_KV_HEADS);
+        if (kv_type == QWEN4_KV_F16) {
+            hipLaunchKernelGGL((k_qsa_main_prep<QWEN4_KV_F16, true, true>), main_grid, dim3(256), 0, st,
+                q_full, k_in, v_in, q_norm_w, k_norm_w, nullptr,
+                q_rot_out, gate_out, k_cache, v_cache, B, 0, d_pos, eps, d_block_tables, max_pages_per_seq);
+        } else if (kv_type == QWEN4_KV_Q8_0) {
+            hipLaunchKernelGGL((k_qsa_main_prep<QWEN4_KV_Q8_0, true, true>), main_grid, dim3(256), 0, st,
+                q_full, k_in, v_in, q_norm_w, k_norm_w, nullptr,
+                q_rot_out, gate_out, k_cache, v_cache, B, 0, d_pos, eps, d_block_tables, max_pages_per_seq);
+        } else {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+    }
+
+    if (q_idx_in != nullptr) {
+        if (!k_idx_raw_in || !idx_q_norm_w || !idx_k_norm_w || !q_idx_rot_out ||
+            !k_idx_pooled_cache || !k_idx_tail_pool) {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        hipLaunchKernelGGL((k_qsa_idx_q_prep<true>), dim3(B, QSA_IDX_HEADS), dim3(128), 0, st,
+            q_idx_in, idx_q_norm_w, nullptr, q_idx_rot_out, B, 0, d_pos, eps);
+        rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+
+        if (idx_kv_type == QWEN4_KV_F16) {
+            hipLaunchKernelGGL((k_qsa_idx_pool_blocks<QWEN4_KV_F16, true, true>), dim3(B), dim3(128), 0, st,
+                k_idx_tail_pool, k_idx_raw_in, idx_k_norm_w, k_idx_pooled_cache,
+                0, 0, d_pos, eps, d_block_tables, max_pages_per_seq, d_slot_ids,
+                tail_slot_stride_floats, tail_layer_off_floats);
+        } else if (idx_kv_type == QWEN4_KV_Q8_0) {
+            hipLaunchKernelGGL((k_qsa_idx_pool_blocks<QWEN4_KV_Q8_0, true, true>), dim3(B), dim3(128), 0, st,
+                k_idx_tail_pool, k_idx_raw_in, idx_k_norm_w, k_idx_pooled_cache,
+                0, 0, d_pos, eps, d_block_tables, max_pages_per_seq, d_slot_ids,
+                tail_slot_stride_floats, tail_layer_off_floats);
+        } else {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+
+        if (update_tail) {
+            hipLaunchKernelGGL(k_qsa_idx_update_tail_batched, dim3(B), dim3(128), 0, st,
+                k_idx_tail_pool, tail_slot_stride_floats, tail_layer_off_floats,
+                k_idx_raw_in, d_pos, d_slot_ids, B);
+            rc = static_cast<int>(hipGetLastError());
+        }
+    }
+    return rc;
+}
+
+int qwen4_qsa_indexer_topk_paged(
+    const float* q_idx_rot,
+    const void* k_idx_pooled_cache,
+    const int32_t* d_block_table,
+    int32_t* out_selected_blocks,
+    int32_t* out_n_selected,
+    void* workspace,
+    int idx_kv_type,
+    int M,
+    int base_pos,
+    int top_k_blocks,
+    qwen4_stream_t stream
+) {
+    if (!d_block_table) {
+        return qwen4_qsa_indexer_topk(
+            q_idx_rot, k_idx_pooled_cache, out_selected_blocks, out_n_selected,
+            workspace, idx_kv_type, M, base_pos, top_k_blocks, stream);
+    }
+    if (!q_idx_rot || !k_idx_pooled_cache || !out_selected_blocks || !out_n_selected ||
+        M <= 0 || base_pos < 0 || top_k_blocks <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+
+    if (M > 8) {
+        if (idx_kv_type != QWEN4_KV_F16 && idx_kv_type != QWEN4_KV_Q8_0) {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        constexpr int IDX_SLICE_M = 512;
+        for (int m_off = 0; m_off < M; m_off += IDX_SLICE_M) {
+            const int m_cur            = (M - m_off < IDX_SLICE_M) ? (M - m_off) : IDX_SLICE_M;
+            const int slice_base_pos   = base_pos + m_off;
+            const int slice_max_blocks = (slice_base_pos + m_cur) >> 2;
+            const float* q_slice       = q_idx_rot + size_t(m_off) * (QSA_IDX_HEADS * QSA_IDX_DIM);
+            int32_t* sel_slice         = out_selected_blocks + size_t(m_off) * top_k_blocks;
+            int32_t* nsel_slice        = out_n_selected + m_off;
+
+            if (slice_max_blocks > top_k_blocks) {
+                if (!workspace) return static_cast<int>(hipErrorInvalidValue);
+                auto* scores = static_cast<float*>(workspace);
+                dim3 wgrid((slice_max_blocks + 63) / 64, (m_cur + 63) / 64);
+                if (idx_kv_type == QWEN4_KV_F16) {
+                    hipLaunchKernelGGL((k_qsa_idx_score_wmma<QWEN4_KV_F16, true>), wgrid, dim3(256), 0, st,
+                        q_slice, k_idx_pooled_cache, scores, m_cur, slice_base_pos, slice_max_blocks, d_block_table);
+                } else {
+                    hipLaunchKernelGGL((k_qsa_idx_score_wmma<QWEN4_KV_Q8_0, true>), wgrid, dim3(256), 0, st,
+                        q_slice, k_idx_pooled_cache, scores, m_cur, slice_base_pos, slice_max_blocks, d_block_table);
+                }
+                int rc = static_cast<int>(hipGetLastError());
+                if (rc != 0) return rc;
+            }
+
+            hipLaunchKernelGGL((k_qsa_idx_radix_topk<false>), dim3(m_cur), dim3(256), 0, st,
+                static_cast<const float*>(workspace), sel_slice, nsel_slice,
+                slice_base_pos, nullptr, slice_max_blocks, top_k_blocks);
+            int rc = static_cast<int>(hipGetLastError());
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    const int max_blocks = (base_pos + M) >> 2;
+    if (max_blocks > top_k_blocks) {
+        if (!workspace) return static_cast<int>(hipErrorInvalidValue);
+        auto* scores = static_cast<float*>(workspace);
+        const int raw_gx = (max_blocks + 7) / 8;
+        const int gx = (raw_gx < 160) ? raw_gx : 160;
+
+        if (idx_kv_type == QWEN4_KV_F16) {
+            if (M == 1) {
+                hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_F16, 1, true, false>), dim3(gx, 1), dim3(256), 0, st,
+                    q_idx_rot, k_idx_pooled_cache, scores, M, base_pos, nullptr, max_blocks, top_k_blocks, d_block_table, 0);
+            } else {
+                hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_F16, 4, true, false>), dim3(gx, (M + 3) / 4), dim3(256), 0, st,
+                    q_idx_rot, k_idx_pooled_cache, scores, M, base_pos, nullptr, max_blocks, top_k_blocks, d_block_table, 0);
+            }
+        } else if (idx_kv_type == QWEN4_KV_Q8_0) {
+            if (M == 1) {
+                hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_Q8_0, 1, true, false>), dim3(gx, 1), dim3(256), 0, st,
+                    q_idx_rot, k_idx_pooled_cache, scores, M, base_pos, nullptr, max_blocks, top_k_blocks, d_block_table, 0);
+            } else {
+                hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_Q8_0, 4, true, false>), dim3(gx, (M + 3) / 4), dim3(256), 0, st,
+                    q_idx_rot, k_idx_pooled_cache, scores, M, base_pos, nullptr, max_blocks, top_k_blocks, d_block_table, 0);
+            }
+        } else {
+            return static_cast<int>(hipErrorInvalidValue);
+        }
+        int rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+    }
+
+    hipLaunchKernelGGL((k_qsa_idx_radix_topk<false>), dim3(M), dim3(256), 0, st,
+        static_cast<const float*>(workspace), out_selected_blocks, out_n_selected,
+        base_pos, nullptr, max_blocks, top_k_blocks);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4_qsa_indexer_topk_batched(
+    const float* q_idx_rot,
+    const void* k_idx_pooled_cache,
+    const int32_t* d_block_tables,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    int32_t* out_selected_blocks,
+    int32_t* out_n_selected,
+    void* workspace,
+    int score_row_stride,
+    int idx_kv_type,
+    int B,
+    int top_k_blocks,
+    qwen4_stream_t stream
+) {
+    if (!q_idx_rot || !k_idx_pooled_cache || !d_block_tables || !d_pos ||
+        !out_selected_blocks || !out_n_selected || !workspace ||
+        B <= 0 || B > 8 || max_pages_per_seq <= 0 || score_row_stride <= 0 || top_k_blocks <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    auto* scores = static_cast<float*>(workspace);
+    const int gx = (B == 1) ? 160 : ((B <= 2) ? 80 : 40);
+
+    if (idx_kv_type == QWEN4_KV_F16) {
+        hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_F16, 1, true, true>), dim3(gx, B), dim3(256), 0, st,
+            q_idx_rot, k_idx_pooled_cache, scores, B, 0, d_pos, score_row_stride, top_k_blocks,
+            d_block_tables, max_pages_per_seq);
+    } else if (idx_kv_type == QWEN4_KV_Q8_0) {
+        hipLaunchKernelGGL((k_qsa_idx_score<QWEN4_KV_Q8_0, 1, true, true>), dim3(gx, B), dim3(256), 0, st,
+            q_idx_rot, k_idx_pooled_cache, scores, B, 0, d_pos, score_row_stride, top_k_blocks,
+            d_block_tables, max_pages_per_seq);
+    } else {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    int rc = static_cast<int>(hipGetLastError());
+    if (rc != 0) return rc;
+
+    hipLaunchKernelGGL((k_qsa_idx_radix_topk<true>), dim3(B), dim3(256), 0, st,
+        scores, out_selected_blocks, out_n_selected, 0, d_pos, score_row_stride, top_k_blocks);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4_qsa_sparse_attn_paged(
+    const float* q_rot,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_table,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int M,
+    int base_pos,
+    int top_k_blocks,
+    qwen4_stream_t stream
+) {
+    if (!d_block_table) {
+        return qwen4_qsa_sparse_attn(
+            q_rot, gate_opt, k_cache, v_cache, selected_blocks_opt, n_selected_opt, attn_out,
+            workspace_opt, workspace_bytes, kv_type, M, base_pos, top_k_blocks, stream);
+    }
+    if (!q_rot || !k_cache || !v_cache || !attn_out || M <= 0 || base_pos < 0 || top_k_blocks <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (kv_type != QWEN4_KV_F16 && kv_type != QWEN4_KV_Q8_0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const bool use_sparse = (selected_blocks_opt != nullptr && n_selected_opt != nullptr &&
+                             (base_pos + M) > (top_k_blocks * 4 + 3));
+
+    if (!use_sparse && M >= 16) {
+        dim3 grid((M + 31) / 32, QSA_Q_HEADS);
+        if (kv_type == QWEN4_KV_F16) {
+            hipLaunchKernelGGL((k_qsa_dense_prefill_wmma<QWEN4_KV_F16, true>), grid, dim3(128), 0, st,
+                q_rot, gate_opt, k_cache, v_cache, attn_out, M, base_pos, d_block_table);
+        } else {
+            hipLaunchKernelGGL((k_qsa_dense_prefill_wmma<QWEN4_KV_Q8_0, true>), grid, dim3(128), 0, st,
+                q_rot, gate_opt, k_cache, v_cache, attn_out, M, base_pos, d_block_table);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    if (use_sparse && M > 8) {
+        dim3 grid(M, QSA_KV_HEADS);
+        if (kv_type == QWEN4_KV_F16) {
+            hipLaunchKernelGGL((k_qsa_sparse_prefill_gqa12_wmma<QWEN4_KV_F16, true>), grid, dim3(128), 0, st,
+                q_rot, gate_opt, k_cache, v_cache, selected_blocks_opt, n_selected_opt,
+                attn_out, base_pos, top_k_blocks, d_block_table);
+        } else {
+            hipLaunchKernelGGL((k_qsa_sparse_prefill_gqa12_wmma<QWEN4_KV_Q8_0, true>), grid, dim3(128), 0, st,
+                q_rot, gate_opt, k_cache, v_cache, selected_blocks_opt, n_selected_opt,
+                attn_out, base_pos, top_k_blocks, d_block_table);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const int max_attend = use_sparse ? (top_k_blocks * 4 + 3) : (base_pos + M);
+    int n_splits = 1;
+    if (workspace_opt != nullptr && max_attend >= 256) {
+        const size_t need = qwen4_qsa_attn_workspace_bytes(M);
+        if (workspace_bytes >= need) {
+            int target = (M == 1) ? 20 : ((M <= 4) ? 8 : ((M <= 8) ? 4 : 1));
+            int cap_by_len = max_attend / 64;
+            n_splits = max(1, min(QSA_MAX_SPLITS, min(target, cap_by_len)));
+        }
+    }
+
+    float* partial_o = nullptr;
+    float* partial_m = nullptr;
+    float* partial_l = nullptr;
+    if (n_splits > 1) {
+        const size_t mh_splits = size_t(M) * QSA_Q_HEADS * n_splits;
+        const size_t s_o = align_up_256(mh_splits * QSA_HEAD_DIM * sizeof(float));
+        const size_t s_m = align_up_256(mh_splits * sizeof(float));
+        auto* base = static_cast<uint8_t*>(workspace_opt);
+        partial_o = reinterpret_cast<float*>(base);
+        partial_m = reinterpret_cast<float*>(base + s_o);
+        partial_l = reinterpret_cast<float*>(base + s_o + s_m);
+    }
+
+    dim3 grid(M, QSA_KV_HEADS, n_splits);
+#define LAUNCH_QSA_PAGED(KVT, SP, SS)                                                                   \
+    hipLaunchKernelGGL((k_qsa_gqa_splitk<KVT, SP, SS, true, false>), grid, dim3(384), 0, st,            \
+        q_rot, (SS) ? gate_opt : nullptr, k_cache, v_cache,                                             \
+        (SP) ? selected_blocks_opt : nullptr, (SP) ? n_selected_opt : nullptr,                          \
+        (SS) ? attn_out : nullptr, (SS) ? nullptr : partial_o, (SS) ? nullptr : partial_m,              \
+        (SS) ? nullptr : partial_l, base_pos, nullptr, top_k_blocks, n_splits, d_block_table, 0)
+
+    if (n_splits == 1) {
+        if (kv_type == QWEN4_KV_F16) {
+            if (use_sparse) LAUNCH_QSA_PAGED(QWEN4_KV_F16, true, true);
+            else            LAUNCH_QSA_PAGED(QWEN4_KV_F16, false, true);
+        } else {
+            if (use_sparse) LAUNCH_QSA_PAGED(QWEN4_KV_Q8_0, true, true);
+            else            LAUNCH_QSA_PAGED(QWEN4_KV_Q8_0, false, true);
+        }
+        return static_cast<int>(hipGetLastError());
+    } else {
+        if (kv_type == QWEN4_KV_F16) {
+            if (use_sparse) LAUNCH_QSA_PAGED(QWEN4_KV_F16, true, false);
+            else            LAUNCH_QSA_PAGED(QWEN4_KV_F16, false, false);
+        } else {
+            if (use_sparse) LAUNCH_QSA_PAGED(QWEN4_KV_Q8_0, true, false);
+            else            LAUNCH_QSA_PAGED(QWEN4_KV_Q8_0, false, false);
+        }
+        int rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+        hipLaunchKernelGGL(k_qsa_splitk_reduce, dim3(M, QSA_Q_HEADS), dim3(256), 0, st,
+            partial_o, partial_m, partial_l, gate_opt, attn_out, n_splits);
+        return static_cast<int>(hipGetLastError());
+    }
+#undef LAUNCH_QSA_PAGED
+}
+
+int qwen4_qsa_sparse_attn_batched(
+    const float* q_rot,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_tables,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int B,
+    int top_k_blocks,
+    int use_sparse,
+    int fixed_n_splits,
+    qwen4_stream_t stream
+) {
+    if (!q_rot || !k_cache || !v_cache || !d_block_tables || !d_pos || !attn_out ||
+        B <= 0 || B > 8 || max_pages_per_seq <= 0 || top_k_blocks <= 0 ||
+        fixed_n_splits <= 0 || fixed_n_splits > QSA_MAX_SPLITS) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    if (kv_type != QWEN4_KV_F16 && kv_type != QWEN4_KV_Q8_0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const bool sparse = (use_sparse != 0);
+    if (sparse && (!selected_blocks_opt || !n_selected_opt)) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    dim3 grid(B, QSA_KV_HEADS, fixed_n_splits);
+
+#define LAUNCH_QSA_BAT(KVT, SP, SS)                                                                     \
+    hipLaunchKernelGGL((k_qsa_gqa_splitk<KVT, SP, SS, true, true>), grid, dim3(384), 0, st,             \
+        q_rot, (SS) ? gate_opt : nullptr, k_cache, v_cache,                                             \
+        (SP) ? selected_blocks_opt : nullptr, (SP) ? n_selected_opt : nullptr,                          \
+        (SS) ? attn_out : nullptr, (SS) ? nullptr : partial_o, (SS) ? nullptr : partial_m,              \
+        (SS) ? nullptr : partial_l, 0, d_pos, top_k_blocks, fixed_n_splits,                             \
+        d_block_tables, max_pages_per_seq)
+
+    if (fixed_n_splits == 1) {
+        float* partial_o = nullptr;
+        float* partial_m = nullptr;
+        float* partial_l = nullptr;
+        if (kv_type == QWEN4_KV_F16) {
+            if (sparse) LAUNCH_QSA_BAT(QWEN4_KV_F16, true, true);
+            else        LAUNCH_QSA_BAT(QWEN4_KV_F16, false, true);
+        } else {
+            if (sparse) LAUNCH_QSA_BAT(QWEN4_KV_Q8_0, true, true);
+            else        LAUNCH_QSA_BAT(QWEN4_KV_Q8_0, false, true);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const size_t need = qwen4_qsa_attn_workspace_bytes(B);
+    if (!workspace_opt || workspace_bytes < need) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const size_t mh_splits = size_t(B) * QSA_Q_HEADS * fixed_n_splits;
+    const size_t s_o = align_up_256(mh_splits * QSA_HEAD_DIM * sizeof(float));
+    const size_t s_m = align_up_256(mh_splits * sizeof(float));
+    auto* base = static_cast<uint8_t*>(workspace_opt);
+    float* partial_o = reinterpret_cast<float*>(base);
+    float* partial_m = reinterpret_cast<float*>(base + s_o);
+    float* partial_l = reinterpret_cast<float*>(base + s_o + s_m);
+
+    if (kv_type == QWEN4_KV_F16) {
+        if (sparse) LAUNCH_QSA_BAT(QWEN4_KV_F16, true, false);
+        else        LAUNCH_QSA_BAT(QWEN4_KV_F16, false, false);
+    } else {
+        if (sparse) LAUNCH_QSA_BAT(QWEN4_KV_Q8_0, true, false);
+        else        LAUNCH_QSA_BAT(QWEN4_KV_Q8_0, false, false);
+    }
+    int rc = static_cast<int>(hipGetLastError());
+    if (rc != 0) return rc;
+
+    hipLaunchKernelGGL(k_qsa_splitk_reduce, dim3(B, QSA_Q_HEADS), dim3(256), 0, st,
+        partial_o, partial_m, partial_l, gate_opt, attn_out, fixed_n_splits);
+    return static_cast<int>(hipGetLastError());
+#undef LAUNCH_QSA_BAT
 }
 
 } // extern "C"

@@ -119,6 +119,8 @@ pub struct RenderedPrompt {
     pub prompt: String,
     pub starts_in_thinking: bool,
     pub has_image: bool,
+    /// Byte offset inside `prompt` immediately after the leading `<|im_start|>system...<|im_end|>\n` block.
+    pub system_prefix_bytes: usize,
 }
 
 /// Renders OpenAI `messages` and optional `tools` using Qwen3.8-27B's exact GGUF chat template.
@@ -232,6 +234,7 @@ pub fn render_qwen38_chat_prompt(
         out.push_str(reasoning_instructions);
         out.push_str("<|im_end|>\n");
     }
+    let system_prefix_bytes = out.len();
 
     // 4. Find last_query_index (last user message that isn't a <tool_response>...</tool_response>).
     let mut last_query_index = messages.len().saturating_sub(1);
@@ -380,6 +383,7 @@ pub fn render_qwen38_chat_prompt(
         prompt: out,
         starts_in_thinking,
         has_image,
+        system_prefix_bytes,
     })
 }
 

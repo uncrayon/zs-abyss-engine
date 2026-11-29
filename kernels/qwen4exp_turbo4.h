@@ -165,6 +165,90 @@ int qwen4_qsa_sparse_attn_turbo4_graph(
     qwen4_stream_t stream
 );
 
+// ============================================================================
+// 5. Paged KV (page_size=64) & Batched B=1..8 TurboQuant4 QSA Variants
+// ============================================================================
+int qwen4_qsa_prep_and_store_turbo4_paged(
+    const float* q_full,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* pos_4d,
+    const float* tq_params,
+    float* q_rot_out,
+    float* q_proj_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_table,
+    int M,
+    int base_pos,
+    float eps,
+    qwen4_stream_t stream
+);
+
+int qwen4_qsa_prep_and_store_turbo4_batched(
+    const float* q_full,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const float* tq_params,
+    float* q_rot_out,
+    float* q_proj_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_tables,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    int B,
+    float eps,
+    qwen4_stream_t stream
+);
+
+int qwen4_qsa_sparse_attn_turbo4_paged(
+    const float* q_rot,
+    const float* q_proj,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_table,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    const float* tq_params,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int M,
+    int base_pos,
+    int top_k_blocks,
+    qwen4_stream_t stream
+);
+
+int qwen4_qsa_sparse_attn_turbo4_batched(
+    const float* q_rot,
+    const float* q_proj,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_tables,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    const float* tq_params,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int B,
+    int top_k_blocks,
+    int use_sparse,
+    int fixed_n_splits,
+    qwen4_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

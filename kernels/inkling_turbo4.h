@@ -211,6 +211,133 @@ int inkling_flash_attn_turbo4_graph(
     inkling_stream_t stream
 );
 
+// ============================================================================
+// 4. Continuous Batching: Paged Full KV (page_size = 64) & Batched B <= 8
+//    TurboQuant4 Prep/Store & FlashAttention (also serves B = 1 HIP Graph!)
+// ============================================================================
+int inkling_attn_prep_and_store_turbo4_paged(
+    const float* q_in,
+    const float* k_raw_in,
+    const float* v_raw_in,
+    const float* r_in,
+    const float* q_clip_scale,
+    const float* r_clip_scale,
+    const void* k_conv_w,
+    const void* v_conv_w,
+    int conv_w_type,
+    const float* k_dyn_taps_opt,
+    const float* v_dyn_taps_opt,
+    const float* tq_params,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    float* q_rot_out,
+    float* q_proj_out,
+    float* r_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_table_opt,
+    int kv_cap,
+    int is_swa,
+    int M,
+    int base_pos,
+    float qk_clip,
+    float rel_clip,
+    int log_scale_floor,
+    float log_scale_alpha,
+    float rms_eps,
+    int update_conv_hist,
+    inkling_stream_t stream
+);
+
+int inkling_attn_prep_and_store_turbo4_batched(
+    const float* q_in,
+    const float* k_raw_in,
+    const float* v_raw_in,
+    const float* r_in,
+    const float* q_clip_scale,
+    const float* r_clip_scale,
+    const void* k_conv_w,
+    const void* v_conv_w,
+    int conv_w_type,
+    const float* k_dyn_taps_opt,
+    const float* v_dyn_taps_opt,
+    const float* tq_params,
+    float* kv_conv_hist_pool,
+    size_t kv_hist_slot_stride_floats,
+    size_t k_hist_layer_off_floats,
+    size_t v_hist_layer_off_floats,
+    float* q_rot_out,
+    float* q_proj_out,
+    float* r_out,
+    void* k_cache_base,
+    void* v_cache_base,
+    size_t cache_slot_stride_bytes,
+    const int32_t* d_block_tables_opt,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    const int32_t* d_slot_ids,
+    int kv_cap,
+    int is_swa,
+    int B,
+    float qk_clip,
+    float rel_clip,
+    int log_scale_floor,
+    float log_scale_alpha,
+    float rms_eps,
+    int update_conv_hist,
+    inkling_stream_t stream
+);
+
+int inkling_flash_attn_turbo4_paged(
+    const float* q_rot,
+    const float* q_proj,
+    const float* r,
+    const float* rel_bias,
+    const float* sinks,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_table_opt,
+    const float* tq_params,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_cap,
+    int is_swa,
+    int swa_window,
+    int n_extent,
+    int M,
+    int base_pos,
+    inkling_stream_t stream
+);
+
+int inkling_flash_attn_turbo4_batched(
+    const float* q_rot,
+    const float* q_proj,
+    const float* r,
+    const float* rel_bias,
+    const float* sinks,
+    const float* gate_opt,
+    const void* k_cache_base,
+    const void* v_cache_base,
+    size_t cache_slot_stride_bytes,
+    const int32_t* d_block_tables_opt,
+    int max_pages_per_seq,
+    const int32_t* d_pos,
+    const int32_t* d_slot_ids,
+    const float* tq_params,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_cap,
+    int is_swa,
+    int swa_window,
+    int n_extent,
+    int B,
+    int fixed_n_splits,
+    inkling_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

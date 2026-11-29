@@ -877,6 +877,9 @@ impl Default for InklingChatRenderOptions {
 pub struct InklingRenderedPrompt {
     pub prompt: String,
     pub has_image: bool,
+    /// Byte offset inside `prompt` immediately after tools + leading system/developer messages
+    /// (used by the continuous-batching scheduler for priority `SystemBoundary` checkpoints).
+    pub system_prefix_bytes: usize,
 }
 
 fn emit_thinking_effort(out: &mut String, effort: InklingReasoningEffort) -> Result<(), String> {
@@ -1005,6 +1008,7 @@ pub fn render_inkling_chat_prompt(
 
     // 2. Render messages, emitting thinking effort immediately before the first non-system message.
     let mut effort_emitted = false;
+    let mut system_prefix_bytes = 0usize;
     for (idx, message) in messages.iter().enumerate() {
         let role = message
             .get("role")
@@ -1013,14 +1017,15 @@ pub fn render_inkling_chat_prompt(
         let base_role_tok = match role {
             "user" => "<|message_user|>",
             "assistant" => "<|message_model|>",
-            "system" => "<|message_system|>",
+            "system" | "developer" => "<|message_system|>",
             "tool" => "<|message_tool|>",
             other => return Err(format!("Unknown message role: {}", other)),
         };
 
-        if !effort_emitted && role != "system" {
+        if !effort_emitted && role != "system" && role != "developer" {
             emit_thinking_effort(&mut out, opts.reasoning_effort)?;
             effort_emitted = true;
+            system_prefix_bytes = out.len();
         }
 
         let mut header = String::from(base_role_tok);
@@ -1204,11 +1209,13 @@ pub fn render_inkling_chat_prompt(
 
     if !effort_emitted {
         emit_thinking_effort(&mut out, opts.reasoning_effort)?;
+        system_prefix_bytes = out.len();
     }
 
     Ok(InklingRenderedPrompt {
         prompt: out,
         has_image,
+        system_prefix_bytes,
     })
 }
 

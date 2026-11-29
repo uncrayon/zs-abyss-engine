@@ -140,6 +140,17 @@ __device__ __forceinline__ int kv_slot_index(int pos, int kv_cap) {
     return (kv_cap > 0) ? (pos % kv_cap) : pos;
 }
 
+template <bool IS_PAGED>
+__device__ __forceinline__ int kv_slot_index_paged(
+    int pos, int kv_cap, const int32_t* __restrict__ block_table
+) {
+    if constexpr (IS_PAGED) {
+        return (block_table[pos >> 6] << 6) | (pos & 63);
+    } else {
+        return (kv_cap > 0) ? (pos % kv_cap) : pos;
+    }
+}
+
 // ============================================================================
 // 1. Embedding Lookup + Optional RMSNorm & Basic Utilities
 // ============================================================================
@@ -1910,7 +1921,7 @@ void k_inkling_sconv_commit_batched(
 // 5. Fused Attention Prep (Q/R Clip+Tau + K/V SConv+Clip/RMSNorm + KV Store)
 //    Single-launch for M==1 (incl. _graph!) and race-free 2-step for M>1!
 // ============================================================================
-template <int KV_TYPE, bool IS_GRAPH>
+template <int KV_TYPE, bool IS_GRAPH, bool IS_PAGED = false>
 __global__ __launch_bounds__(128, 4)
 void k_inkling_attn_prep_and_store(
     const float* __restrict__ q_in,
@@ -1940,7 +1951,8 @@ void k_inkling_attn_prep_and_store(
     int log_scale_floor,
     float log_scale_alpha,
     float rms_eps,
-    int update_hist_inline // only 1 when M == 1 && update_conv_hist != 0
+    int update_hist_inline, // only 1 when M == 1 && update_conv_hist != 0
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int blk  = int(blockIdx.x); // 0..23: Q+R heads, 24..31: K+V heads
     const int t    = int(blockIdx.y); // 0..M-1
@@ -1983,7 +1995,7 @@ void k_inkling_attn_prep_and_store(
     const int kvh  = blk - INKLING_Q_HEADS;
     const int kv_dim = INKLING_KV_HEADS * INKLING_HEAD_DIM; // 1024
     const int ch   = kvh * INKLING_HEAD_DIM + tid;          // 0..1023
-    const int slot = kv_slot_index(q_pos, kv_cap);
+    const int slot = kv_slot_index_paged<IS_PAGED>(q_pos, kv_cap, block_table);
 
     auto read_pad = [&](const float* hist, const float* raw, int idx) -> float {
         return (idx < 3) ? hist[size_t(idx) * kv_dim + ch]
@@ -2073,7 +2085,7 @@ void k_inkling_attn_prep_and_store(
 }
 
 // Prefill T_CHUNK=8 Register-Streaming Attn Prep + KV Store (8x fewer WGs, 3x fewer K/V reads, 1 barrier/tok!)
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __global__ __launch_bounds__(128, 4)
 void k_inkling_attn_prep_and_store_prefill(
     const float* __restrict__ q_in,
@@ -2101,7 +2113,8 @@ void k_inkling_attn_prep_and_store_prefill(
     float rel_clip,
     int log_scale_floor,
     float log_scale_alpha,
-    float rms_eps
+    float rms_eps,
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int blk  = int(blockIdx.x); // 0..23: Q+R heads, 24..31: K+V heads
     const int t0   = int(blockIdx.y) * 8;
@@ -2200,7 +2213,7 @@ void k_inkling_attn_prep_and_store_prefill(
         const float v_inv_rms = rsqrtf(((s_w[buf][4] + s_w[buf][5]) + (s_w[buf][6] + s_w[buf][7])) * (1.0f / 128.0f) + rms_eps);
         vv *= v_inv_rms;
 
-        const int slot = kv_slot_index(base_pos + t, kv_cap);
+        const int slot = kv_slot_index_paged<IS_PAGED>(base_pos + t, kv_cap, block_table);
         if constexpr (KV_TYPE == INKLING_KV_F16) {
             const size_t coff = (size_t(slot) * INKLING_KV_HEADS + kvh) * INKLING_HEAD_DIM + tid;
             static_cast<_Float16*>(k_cache)[coff] = static_cast<_Float16>(kv);
@@ -2260,7 +2273,7 @@ __device__ __forceinline__ float4 load_kv_f4(const void* __restrict__ cache, int
 // High-BW Shared-KV 4-Token-Tiled GQA x M Split-K Decode (M = 1..8 & _graph!)
 // Reads each KV slot ONCE into LDS across ALL 3 GQA Q-heads AND ALL M_TILE queries (up to 24x less KV traffic!)
 // 4x memory-level parallelism (all 4 K+V loads issued up front), batched tile softmax (__expf), zero % modulo!
-template <int KV_TYPE, int M_TILE, bool IS_GRAPH>
+template <int KV_TYPE, int M_TILE, bool IS_GRAPH, bool IS_PAGED = false>
 __global__ __launch_bounds__(96, 4)
 void k_inkling_flash_attn_decode_splitk(
     const float* __restrict__ q,        // [M, 24, 128]
@@ -2280,7 +2293,8 @@ void k_inkling_flash_attn_decode_splitk(
     int M,
     int base_pos_val,
     const int32_t* __restrict__ d_pos,
-    int n_splits
+    int n_splits,
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int kv_h = int(blockIdx.x); // 0..7
     const int sp   = int(blockIdx.z); // 0..n_splits-1
@@ -2336,12 +2350,20 @@ void k_inkling_flash_attn_decode_splitk(
         for (int kp0 = b_lo; kp0 < b_hi; kp0 += 4) {
             const int n_cur = min(4, b_hi - kp0);
             int slots[4];
-            #pragma unroll
-            for (int tk = 0; tk < 4; ++tk) {
-                slots[tk] = cur_slot;
-                if (tk < n_cur) {
-                    ++cur_slot;
-                    if (kv_cap > 0 && cur_slot == kv_cap) cur_slot = 0;
+            if constexpr (IS_PAGED) {
+                const int phys_base = (block_table[kp0 >> 6] << 6) | (kp0 & 63);
+                #pragma unroll
+                for (int tk = 0; tk < 4; ++tk) {
+                    slots[tk] = phys_base + tk;
+                }
+            } else {
+                #pragma unroll
+                for (int tk = 0; tk < 4; ++tk) {
+                    slots[tk] = cur_slot;
+                    if (tk < n_cur) {
+                        ++cur_slot;
+                        if (kv_cap > 0 && cur_slot == kv_cap) cur_slot = 0;
+                    }
                 }
             }
 
@@ -2490,16 +2512,18 @@ __device__ __forceinline__ int fa_vt_swiz_chunk(int d, int c) {
 }
 
 // Fast 32x128 Transposed V Tile Loader for 96-thread (3-wave) WMMA Prefill FlashAttention
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __device__ __forceinline__ void load_v_tile_transposed_32x128_96t(
     const void* __restrict__ cache,
     int kv_h,
     int kv_start,
     int kv_end,
     int kv_cap,
-    _Float16 s_vt[128][32]
+    _Float16 s_vt[128][32],
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int tid = int(threadIdx.x); // 0..95
+    const int paged_base = IS_PAGED ? ((block_table[kv_start >> 6] << 6) | (kv_start & 63)) : 0;
     if constexpr (KV_TYPE == INKLING_KV_F16) {
         const auto* c_f16 = static_cast<const _Float16*>(cache);
         #pragma unroll 1
@@ -2511,7 +2535,7 @@ __device__ __forceinline__ void load_v_tile_transposed_32x128_96t(
                 const int kp  = kv_start + r;
                 Half8 v = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (kp < kv_end) {
-                    const int slot = kv_slot_index(kp, kv_cap);
+                    const int slot = IS_PAGED ? (paged_base + r) : kv_slot_index(kp, kv_cap);
                     v = *reinterpret_cast<const Half8*>(&c_f16[(size_t(slot) * INKLING_KV_HEADS + kv_h) * INKLING_HEAD_DIM + c8]);
                 }
                 const int rc = r >> 3;
@@ -2536,7 +2560,7 @@ __device__ __forceinline__ void load_v_tile_transposed_32x128_96t(
                 const int rl  = r & 7;
                 const int d0  = blk * 32;
                 if (kp < kv_end) {
-                    const int slot = kv_slot_index(kp, kv_cap);
+                    const int slot = IS_PAGED ? (paged_base + r) : kv_slot_index(kp, kv_cap);
                     const kv_block_q8_0* b = c_q8 + (size_t(slot) * INKLING_KV_HEADS + kv_h) * 4 + blk;
                     const float sc = fp16_to_f32(load_u16_unaligned(&b->d));
                     #pragma unroll
@@ -2561,16 +2585,18 @@ __device__ __forceinline__ void load_v_tile_transposed_32x128_96t(
 }
 
 // Fast 32x128 KV Tile Loader for 96-thread (3-wave, 3-GQA-head-shared) WMMA Prefill FlashAttention
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __device__ __forceinline__ void load_kv_tile_32x128_96t(
     const void* __restrict__ cache,
     int kv_h,
     int kv_start,
     int kv_end,
     int kv_cap,
-    _Float16 s_kv[32][136]
+    _Float16 s_kv[32][136],
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     const int tid = int(threadIdx.x); // 0..95
+    const int paged_base = IS_PAGED ? ((block_table[kv_start >> 6] << 6) | (kv_start & 63)) : 0;
     if constexpr (KV_TYPE == INKLING_KV_F16) {
         const auto* c_f16 = static_cast<const _Float16*>(cache);
         #pragma unroll 1
@@ -2582,7 +2608,7 @@ __device__ __forceinline__ void load_kv_tile_32x128_96t(
                 const int kp  = kv_start + r;
                 Half8 v = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (kp < kv_end) {
-                    const int slot = kv_slot_index(kp, kv_cap);
+                    const int slot = IS_PAGED ? (paged_base + r) : kv_slot_index(kp, kv_cap);
                     v = *reinterpret_cast<const Half8*>(&c_f16[(size_t(slot) * INKLING_KV_HEADS + kv_h) * INKLING_HEAD_DIM + c8]);
                 }
                 *reinterpret_cast<Half8*>(&s_kv[r][c8]) = v;
@@ -2599,7 +2625,7 @@ __device__ __forceinline__ void load_kv_tile_32x128_96t(
                 const int kp  = kv_start + r;
                 _Float16* dst = &s_kv[r][blk * 32];
                 if (kp < kv_end) {
-                    const int slot = kv_slot_index(kp, kv_cap);
+                    const int slot = IS_PAGED ? (paged_base + r) : kv_slot_index(kp, kv_cap);
                     const kv_block_q8_0* b = c_q8 + (size_t(slot) * INKLING_KV_HEADS + kv_h) * 4 + blk;
                     const float sc = fp16_to_f32(load_u16_unaligned(&b->d));
                     #pragma unroll
@@ -2622,7 +2648,7 @@ __device__ __forceinline__ void load_kv_tile_32x128_96t(
 
 // Zero-Idle-Wave 3-GQA-Head-Shared Full-D FlashAttention-2 Prefill WMMA (3 waves = 96t, BM=16 x 3 GQA, BN=32, D=128)
 // Each wave owns FULL D=128 (0% idle waves, 0 s_scores/s_scalar LDS, V-load overlapped with log2 softmax, 14.1 KiB LDS!)
-template <int KV_TYPE>
+template <int KV_TYPE, bool IS_PAGED = false>
 __global__ __launch_bounds__(96, 4)
 void k_inkling_flash_attn_prefill_wmma(
     const float* __restrict__ q,        // [M, 24, 128]
@@ -2638,7 +2664,8 @@ void k_inkling_flash_attn_prefill_wmma(
     int swa_window,
     int n_extent,
     int T,
-    int base_pos
+    int base_pos,
+    const int32_t* __restrict__ block_table = nullptr
 ) {
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float SCALE_LOG2 = INKLING_ATTN_SCALE * LOG2E;
@@ -2736,7 +2763,7 @@ void k_inkling_flash_attn_prefill_wmma(
     const int kv_loop_start = is_swa ? (max(0, min_q_pos - swa_window + 1) & ~31) : 0;
 
     for (int kv_start = kv_loop_start; kv_start < total_kv_end; kv_start += 32) {
-        load_kv_tile_32x128_96t<KV_TYPE>(k_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.k);
+        load_kv_tile_32x128_96t<KV_TYPE, IS_PAGED>(k_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.k, block_table);
 
         const int d_lo = max(0, min_q_pos - (kv_start + 31));
         const int d_hi = min(n_extent - 1, max_q_pos - kv_start);
@@ -2813,9 +2840,9 @@ void k_inkling_flash_attn_prefill_wmma(
         // Issue V tile loads: XOR-swizzled transposed s_vt for F16 (0-conflict ds_load_b128 in P@V!),
         // row-major s_kv for Q8_0 (keeps Q8_0 at 0 spills!) while running online log2 softmax!
         if constexpr (KV_TYPE == INKLING_KV_F16) {
-            load_v_tile_transposed_32x128_96t<INKLING_KV_F16>(v_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.vt);
+            load_v_tile_transposed_32x128_96t<INKLING_KV_F16, IS_PAGED>(v_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.vt, block_table);
         } else {
-            load_kv_tile_32x128_96t<KV_TYPE>(v_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.k);
+            load_kv_tile_32x128_96t<KV_TYPE, IS_PAGED>(v_cache, kv_h, kv_start, total_kv_end, kv_cap, s_kv_u.k, block_table);
         }
 
         const bool is_interior = (kv_start + 31 <= min_q_pos) && (!is_swa || (max_q_pos - kv_start) < swa_window);
@@ -2896,6 +2923,403 @@ void k_inkling_flash_attn_prefill_wmma(
             store_o(O0[j],   0); store_o(O1[j],  16); store_o(O2[j],  32); store_o(O3[j],  48);
             store_o(O4[j],  64); store_o(O5[j],  80); store_o(O6[j],  96); store_o(O7[j], 112);
         }
+    }
+}
+
+// ============================================================================
+// 7. Continuous Batching: Batched B <= 8 (and B = 1 Zero-Recapture Graph!)
+//    SConv, Attention Prep/Store, and Paged/Pooled Split-K FlashAttention
+// ============================================================================
+
+__global__ __launch_bounds__(256)
+void k_inkling_sconv_residual_batched(
+    const float* __restrict__ cur_in,
+    const void* __restrict__ w_static,
+    int w_type,
+    const float* __restrict__ dyn_taps_opt,
+    const float* __restrict__ add_res_opt,
+    float* __restrict__ conv_hist_pool,
+    size_t hist_slot_stride_floats,
+    size_t hist_layer_offset_floats,
+    const int32_t* __restrict__ d_slot_ids,
+    float* __restrict__ out,
+    int B,
+    int channels,
+    int n_heads_dyn,
+    int head_dim_dyn,
+    int update_hist
+) {
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int b = int(blockIdx.y);
+    if (c >= channels || b >= B) return;
+
+    const int slot = d_slot_ids[b];
+    float* conv_hist = conv_hist_pool + size_t(slot) * hist_slot_stride_floats + hist_layer_offset_floats;
+
+    const float h0 = conv_hist[size_t(0) * channels + c];
+    const float h1 = conv_hist[size_t(1) * channels + c];
+    const float h2 = conv_hist[size_t(2) * channels + c];
+    const float x0 = cur_in[size_t(b) * channels + c];
+
+    float w0 = read_typed_f32(w_static, w_type, size_t(c) * 4 + 0);
+    float w1 = read_typed_f32(w_static, w_type, size_t(c) * 4 + 1);
+    float w2 = read_typed_f32(w_static, w_type, size_t(c) * 4 + 2);
+    float w3 = read_typed_f32(w_static, w_type, size_t(c) * 4 + 3);
+    float scale = 0.44721359549995793f;
+
+    if (dyn_taps_opt != nullptr) {
+        const int h = c / head_dim_dyn;
+        const float* dt = dyn_taps_opt + size_t(b) * (n_heads_dyn * 4) + h * 4;
+        w3 += dt[0];
+        w2 += dt[1];
+        w1 += dt[2];
+        w0 += dt[3];
+        scale = 0.3333333333333333f;
+    }
+
+    const float conv = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, x0 * w3)));
+    float y = (x0 + conv) * scale;
+    if (add_res_opt != nullptr) y += add_res_opt[size_t(b) * channels + c];
+    out[size_t(b) * channels + c] = y;
+
+    if (update_hist) {
+        conv_hist[size_t(0) * channels + c] = h1;
+        conv_hist[size_t(1) * channels + c] = h2;
+        conv_hist[size_t(2) * channels + c] = x0;
+    }
+}
+
+template <int KV_TYPE, bool IS_PAGED>
+__global__ __launch_bounds__(128, 4)
+void k_inkling_attn_prep_and_store_batched(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_raw_in,
+    const float* __restrict__ v_raw_in,
+    const float* __restrict__ r_in,
+    const float* __restrict__ q_clip_scale,
+    const float* __restrict__ r_clip_scale,
+    const void* __restrict__ k_conv_w,
+    const void* __restrict__ v_conv_w,
+    int conv_w_type,
+    const float* __restrict__ k_dyn_taps_opt,
+    const float* __restrict__ v_dyn_taps_opt,
+    float* __restrict__ kv_conv_hist_pool,
+    size_t kv_hist_slot_stride_floats,
+    size_t k_hist_layer_off_floats,
+    size_t v_hist_layer_off_floats,
+    float* __restrict__ q_out,
+    float* __restrict__ r_out,
+    void* __restrict__ k_cache_base,
+    void* __restrict__ v_cache_base,
+    size_t cache_slot_stride_bytes,
+    const int32_t* __restrict__ d_block_tables_opt,
+    int max_pages_per_seq,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_slot_ids,
+    int kv_cap,
+    int is_swa,
+    int B,
+    float qk_clip,
+    float rel_clip,
+    int log_scale_floor,
+    float log_scale_alpha,
+    float rms_eps,
+    int update_conv_hist
+) {
+    const int blk  = int(blockIdx.x); // 0..23: Q+R heads, 24..31: K+V heads
+    const int b    = int(blockIdx.y); // 0..B-1
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (b >= B) return;
+
+    const int q_pos = d_pos[b];
+    __shared__ float s_w[4];
+
+    if (blk < INKLING_Q_HEADS) {
+        const int qh = blk;
+        const float tau = is_swa ? 1.0f : compute_log_tau(q_pos, log_scale_floor, log_scale_alpha);
+
+        const size_t q_off = (size_t(b) * INKLING_Q_HEADS + qh) * INKLING_HEAD_DIM + tid;
+        const float qv = q_in[q_off] * q_clip_scale[size_t(qh) * INKLING_HEAD_DIM + tid];
+        const float w_sq = wave32_sum(qv * qv);
+        if (lane == 0) s_w[wave] = w_sq;
+        __syncthreads();
+        const float l2_q = sqrtf((s_w[0] + s_w[1]) + (s_w[2] + s_w[3])) + 1e-6f;
+        q_out[q_off] = qv * (fminf(qk_clip / l2_q, 1.0f) * tau);
+
+        if (tid < INKLING_D_REL) {
+            const size_t r_off = (size_t(b) * INKLING_Q_HEADS + qh) * INKLING_D_REL + tid;
+            const float rv = r_in[r_off] * r_clip_scale[size_t(qh) * INKLING_D_REL + tid];
+            const float r_sq = halfwave16_sum(rv * rv);
+            r_out[r_off] = rv * (fminf(rel_clip / (sqrtf(r_sq) + 1e-6f), 1.0f) * tau);
+        }
+        return;
+    }
+
+    const int kvh    = blk - INKLING_Q_HEADS;
+    const int kv_dim = INKLING_KV_HEADS * INKLING_HEAD_DIM;
+    const int ch     = kvh * INKLING_HEAD_DIM + tid;
+    const int seq_slot = d_slot_ids[b];
+
+    float* k_conv_hist = kv_conv_hist_pool + size_t(seq_slot) * kv_hist_slot_stride_floats + k_hist_layer_off_floats;
+    float* v_conv_hist = kv_conv_hist_pool + size_t(seq_slot) * kv_hist_slot_stride_floats + v_hist_layer_off_floats;
+
+    const float kx0 = k_conv_hist[size_t(0) * kv_dim + ch];
+    const float kx1 = k_conv_hist[size_t(1) * kv_dim + ch];
+    const float kx2 = k_conv_hist[size_t(2) * kv_dim + ch];
+    const float kx3 = k_raw_in[size_t(b) * kv_dim + ch];
+
+    float kw0 = read_typed_f32(k_conv_w, conv_w_type, size_t(ch) * 4 + 0);
+    float kw1 = read_typed_f32(k_conv_w, conv_w_type, size_t(ch) * 4 + 1);
+    float kw2 = read_typed_f32(k_conv_w, conv_w_type, size_t(ch) * 4 + 2);
+    float kw3 = read_typed_f32(k_conv_w, conv_w_type, size_t(ch) * 4 + 3);
+    float k_scale = 0.44721359549995793f;
+    if (k_dyn_taps_opt != nullptr) {
+        const float* dt = k_dyn_taps_opt + size_t(b) * (INKLING_KV_HEADS * 4) + kvh * 4;
+        kw3 += dt[0]; kw2 += dt[1]; kw1 += dt[2]; kw0 += dt[3];
+        k_scale = 0.3333333333333333f;
+    }
+    float kv = (kx3 + fmaf(kx0, kw0, fmaf(kx1, kw1, fmaf(kx2, kw2, kx3 * kw3)))) * k_scale;
+
+    const float kw_sq = wave32_sum(kv * kv);
+    if (lane == 0) s_w[wave] = kw_sq;
+    __syncthreads();
+    const float k_l2 = sqrtf((s_w[0] + s_w[1]) + (s_w[2] + s_w[3])) + 1e-6f;
+    kv *= fminf(qk_clip / k_l2, 1.0f);
+
+    const float vx0 = v_conv_hist[size_t(0) * kv_dim + ch];
+    const float vx1 = v_conv_hist[size_t(1) * kv_dim + ch];
+    const float vx2 = v_conv_hist[size_t(2) * kv_dim + ch];
+    const float vx3 = v_raw_in[size_t(b) * kv_dim + ch];
+
+    float vw0 = read_typed_f32(v_conv_w, conv_w_type, size_t(ch) * 4 + 0);
+    float vw1 = read_typed_f32(v_conv_w, conv_w_type, size_t(ch) * 4 + 1);
+    float vw2 = read_typed_f32(v_conv_w, conv_w_type, size_t(ch) * 4 + 2);
+    float vw3 = read_typed_f32(v_conv_w, conv_w_type, size_t(ch) * 4 + 3);
+    float v_scale = 0.44721359549995793f;
+    if (v_dyn_taps_opt != nullptr) {
+        const float* dt = v_dyn_taps_opt + size_t(b) * (INKLING_KV_HEADS * 4) + kvh * 4;
+        vw3 += dt[0]; vw2 += dt[1]; vw1 += dt[2]; vw0 += dt[3];
+        v_scale = 0.3333333333333333f;
+    }
+    float vv = (vx3 + fmaf(vx0, vw0, fmaf(vx1, vw1, fmaf(vx2, vw2, vx3 * vw3)))) * v_scale;
+
+    __syncthreads();
+    const float vw_sq = wave32_sum(vv * vv);
+    if (lane == 0) s_w[wave] = vw_sq;
+    __syncthreads();
+    const float v_inv_rms = rsqrtf(((s_w[0] + s_w[1]) + (s_w[2] + s_w[3])) * (1.0f / 128.0f) + rms_eps);
+    vv *= v_inv_rms;
+
+    if (update_conv_hist) {
+        k_conv_hist[size_t(0) * kv_dim + ch] = kx1;
+        k_conv_hist[size_t(1) * kv_dim + ch] = kx2;
+        k_conv_hist[size_t(2) * kv_dim + ch] = kx3;
+        v_conv_hist[size_t(0) * kv_dim + ch] = vx1;
+        v_conv_hist[size_t(1) * kv_dim + ch] = vx2;
+        v_conv_hist[size_t(2) * kv_dim + ch] = vx3;
+    }
+
+    void* k_cache = static_cast<uint8_t*>(k_cache_base) + size_t(seq_slot) * cache_slot_stride_bytes;
+    void* v_cache = static_cast<uint8_t*>(v_cache_base) + size_t(seq_slot) * cache_slot_stride_bytes;
+    const int32_t* bt = IS_PAGED ? (d_block_tables_opt + size_t(b) * max_pages_per_seq) : nullptr;
+    const int kv_slot = kv_slot_index_paged<IS_PAGED>(q_pos, kv_cap, bt);
+
+    if constexpr (KV_TYPE == INKLING_KV_F16) {
+        const size_t coff = (size_t(kv_slot) * INKLING_KV_HEADS + kvh) * INKLING_HEAD_DIM + tid;
+        static_cast<_Float16*>(k_cache)[coff] = static_cast<_Float16>(kv);
+        static_cast<_Float16*>(v_cache)[coff] = static_cast<_Float16>(vv);
+    } else {
+        const size_t boff = (size_t(kv_slot) * INKLING_KV_HEADS + kvh) * 4 + wave;
+        auto* kblk = static_cast<kv_block_q8_0*>(k_cache) + boff;
+        const float kamax = wave32_max(fabsf(kv));
+        const float kd = kamax * (1.0f / 127.0f);
+        const float kinv = (kd > 0.0f) ? (127.0f / kamax) : 0.0f;
+        kblk->qs[lane] = static_cast<int8_t>(max(-127, min(127, static_cast<int32_t>(rintf(kv * kinv)))));
+        if (lane == 0) kblk->d = f32_to_fp16(kd);
+
+        auto* vblk = static_cast<kv_block_q8_0*>(v_cache) + boff;
+        const float vamax = wave32_max(fabsf(vv));
+        const float vd = vamax * (1.0f / 127.0f);
+        const float vinv = (vd > 0.0f) ? (127.0f / vamax) : 0.0f;
+        vblk->qs[lane] = static_cast<int8_t>(max(-127, min(127, static_cast<int32_t>(rintf(vv * vinv)))));
+        if (lane == 0) vblk->d = f32_to_fp16(vd);
+    }
+}
+
+template <int KV_TYPE, bool IS_PAGED>
+__global__ __launch_bounds__(96, 4)
+void k_inkling_flash_attn_decode_batched(
+    const float* __restrict__ q,
+    const float* __restrict__ r,
+    const float* __restrict__ rel_bias,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_opt,
+    const void* __restrict__ k_cache_base,
+    const void* __restrict__ v_cache_base,
+    size_t cache_slot_stride_bytes,
+    const int32_t* __restrict__ d_block_tables_opt,
+    int max_pages_per_seq,
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_slot_ids,
+    float* __restrict__ attn_out,
+    float* __restrict__ split_ml,
+    float* __restrict__ split_o,
+    int kv_cap,
+    int is_swa,
+    int swa_window,
+    int n_extent,
+    int B,
+    int n_splits
+) {
+    const int kv_h = int(blockIdx.x); // 0..7
+    const int b    = int(blockIdx.y); // 0..B-1
+    const int sp   = int(blockIdx.z); // 0..n_splits-1
+    const int tid  = int(threadIdx.x);
+    const int wave = tid >> 5;        // 0..2 -> 3 GQA Q heads
+    const int lane = tid & 31;        // 0..31 -> 4 dims/lane
+    const int d0   = lane * 4;
+    const int q_h  = kv_h * ATTN_GQA_RATIO + wave;
+    if (b >= B) return;
+
+    const int q_pos    = d_pos[b];
+    const int seq_slot = d_slot_ids[b];
+    const void* k_cache = static_cast<const uint8_t*>(k_cache_base) + size_t(seq_slot) * cache_slot_stride_bytes;
+    const void* v_cache = static_cast<const uint8_t*>(v_cache_base) + size_t(seq_slot) * cache_slot_stride_bytes;
+    const int32_t* bt = IS_PAGED ? (d_block_tables_opt + size_t(b) * max_pages_per_seq) : nullptr;
+
+    const int kv_min   = is_swa ? max(0, q_pos - swa_window + 1) : 0;
+    const int kv_max   = q_pos + 1;
+
+    const int stripe    = (n_splits <= 8) ? 16 : ((n_splits <= 16) ? 32 : 64);
+    const int blk_min   = kv_min / stripe;
+    const int blk_max   = (kv_max + stripe - 1) / stripe;
+    const int rem       = blk_min % n_splits;
+    const int first_blk = blk_min + ((sp >= rem) ? (sp - rem) : (sp - rem + n_splits));
+
+    __shared__ alignas(16) float s_k[4][INKLING_HEAD_DIM];
+    __shared__ alignas(16) float s_v[4][INKLING_HEAD_DIM];
+
+    const size_t q_base = (size_t(b) * INKLING_Q_HEADS + q_h) * INKLING_HEAD_DIM;
+    const float4 qv = *reinterpret_cast<const float4*>(q + q_base + d0);
+    const float  rv = r[(size_t(b) * INKLING_Q_HEADS + q_h) * INKLING_D_REL + (lane & 15)];
+    float  m_val = (sp == 0) ? sinks[size_t(b) * INKLING_Q_HEADS + q_h] : NEG_MASK_SCORE;
+    float  l_val = (sp == 0) ? 1.0f : 0.0f;
+    float4 o_acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int blk = first_blk; blk < blk_max; blk += n_splits) {
+        const int b_lo = blk * stripe;
+        const int b_hi = min(kv_max, b_lo + stripe);
+        int cur_slot   = (!IS_PAGED && kv_cap > 0) ? (b_lo % kv_cap) : b_lo;
+
+        for (int kp0 = b_lo; kp0 < b_hi; kp0 += 4) {
+            const int n_cur = min(4, b_hi - kp0);
+            int slots[4];
+            if constexpr (IS_PAGED) {
+                const int phys_base = (bt[kp0 >> 6] << 6) | (kp0 & 63);
+                #pragma unroll
+                for (int tk = 0; tk < 4; ++tk) {
+                    slots[tk] = phys_base + tk;
+                }
+            } else {
+                #pragma unroll
+                for (int tk = 0; tk < 4; ++tk) {
+                    slots[tk] = cur_slot;
+                    if (tk < n_cur) {
+                        ++cur_slot;
+                        if (kv_cap > 0 && cur_slot == kv_cap) cur_slot = 0;
+                    }
+                }
+            }
+
+            if (wave == 0) {
+                float4 k0 = (0 < n_cur) ? load_kv_f4<KV_TYPE>(k_cache, slots[0], kv_h, d0) : make_float4(0,0,0,0);
+                float4 k1 = (1 < n_cur) ? load_kv_f4<KV_TYPE>(k_cache, slots[1], kv_h, d0) : make_float4(0,0,0,0);
+                float4 k2 = (2 < n_cur) ? load_kv_f4<KV_TYPE>(k_cache, slots[2], kv_h, d0) : make_float4(0,0,0,0);
+                float4 k3 = (3 < n_cur) ? load_kv_f4<KV_TYPE>(k_cache, slots[3], kv_h, d0) : make_float4(0,0,0,0);
+                if (0 < n_cur) *reinterpret_cast<float4*>(&s_k[0][d0]) = k0;
+                if (1 < n_cur) *reinterpret_cast<float4*>(&s_k[1][d0]) = k1;
+                if (2 < n_cur) *reinterpret_cast<float4*>(&s_k[2][d0]) = k2;
+                if (3 < n_cur) *reinterpret_cast<float4*>(&s_k[3][d0]) = k3;
+            } else if (wave == 1) {
+                float4 v0 = (0 < n_cur) ? load_kv_f4<KV_TYPE>(v_cache, slots[0], kv_h, d0) : make_float4(0,0,0,0);
+                float4 v1 = (1 < n_cur) ? load_kv_f4<KV_TYPE>(v_cache, slots[1], kv_h, d0) : make_float4(0,0,0,0);
+                float4 v2 = (2 < n_cur) ? load_kv_f4<KV_TYPE>(v_cache, slots[2], kv_h, d0) : make_float4(0,0,0,0);
+                float4 v3 = (3 < n_cur) ? load_kv_f4<KV_TYPE>(v_cache, slots[3], kv_h, d0) : make_float4(0,0,0,0);
+                if (0 < n_cur) *reinterpret_cast<float4*>(&s_v[0][d0]) = v0;
+                if (1 < n_cur) *reinterpret_cast<float4*>(&s_v[1][d0]) = v1;
+                if (2 < n_cur) *reinterpret_cast<float4*>(&s_v[2][d0]) = v2;
+                if (3 < n_cur) *reinterpret_cast<float4*>(&s_v[3][d0]) = v3;
+            }
+            __syncthreads();
+
+            const bool any_rb = ((q_pos - (kp0 + n_cur - 1)) < n_extent) && ((q_pos - kp0) >= 0);
+            float sc[4] = { NEG_MASK_SCORE, NEG_MASK_SCORE, NEG_MASK_SCORE, NEG_MASK_SCORE };
+
+            #pragma unroll
+            for (int tk = 0; tk < 4; ++tk) {
+                if (tk < n_cur) {
+                    const int dist = q_pos - (kp0 + tk);
+                    if (dist >= 0 && (!is_swa || dist < swa_window)) {
+                        const float4 kv = *reinterpret_cast<const float4*>(&s_k[tk][d0]);
+                        const float qk_p = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
+                        float s = wave32_sum(qk_p) * INKLING_ATTN_SCALE;
+                        if (any_rb && dist < n_extent) {
+                            s += halfwave16_sum(rv * rel_bias[size_t(dist) * INKLING_D_REL + (lane & 15)]);
+                        }
+                        sc[tk] = s;
+                    }
+                }
+            }
+
+            const float tmax = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
+            if (tmax > NEG_MASK_THRESH) {
+                const float m_new = (l_val > 0.0f) ? fmaxf(m_val, tmax) : tmax;
+                if (l_val > 0.0f && m_new > m_val) {
+                    const float alpha = __expf(m_val - m_new);
+                    l_val   *= alpha;
+                    o_acc.x *= alpha;
+                    o_acc.y *= alpha;
+                    o_acc.z *= alpha;
+                    o_acc.w *= alpha;
+                }
+                m_val = m_new;
+                #pragma unroll
+                for (int tk = 0; tk < 4; ++tk) {
+                    if (sc[tk] > NEG_MASK_THRESH) {
+                        const float p = __expf(sc[tk] - m_val);
+                        l_val += p;
+                        const float4 vv = *reinterpret_cast<const float4*>(&s_v[tk][d0]);
+                        o_acc.x = fmaf(p, vv.x, o_acc.x);
+                        o_acc.y = fmaf(p, vv.y, o_acc.y);
+                        o_acc.z = fmaf(p, vv.z, o_acc.z);
+                        o_acc.w = fmaf(p, vv.w, o_acc.w);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (n_splits == 1) {
+        const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+        float4 res = make_float4(o_acc.x * inv_l, o_acc.y * inv_l, o_acc.z * inv_l, o_acc.w * inv_l);
+        if (gate_opt != nullptr) {
+            const float4 gv = *reinterpret_cast<const float4*>(gate_opt + q_base + d0);
+            res.x *= sigmoid_f32(gv.x);
+            res.y *= sigmoid_f32(gv.y);
+            res.z *= sigmoid_f32(gv.z);
+            res.w *= sigmoid_f32(gv.w);
+        }
+        *reinterpret_cast<float4*>(attn_out + q_base + d0) = res;
+    } else {
+        const size_t sp_idx = (size_t(b) * INKLING_Q_HEADS + q_h) * n_splits + sp;
+        if (lane == 0) {
+            split_ml[sp_idx * 2 + 0] = m_val;
+            split_ml[sp_idx * 2 + 1] = l_val;
+        }
+        *reinterpret_cast<float4*>(split_o + sp_idx * INKLING_HEAD_DIM + d0) = o_acc;
     }
 }
 
@@ -3384,6 +3808,268 @@ int inkling_flash_attn_graph(
 
     if (eff_splits > 1) {
         hipLaunchKernelGGL(k_inkling_flash_attn_splitk_reduce, dim3(INKLING_Q_HEADS, M), dim3(128), 0, st,
+            split_ml, split_o, gate_opt, attn_out, eff_splits);
+    }
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int inkling_sconv_residual_batched(
+    const float* cur_in, const void* w_static, int w_type,
+    const float* dyn_taps_opt, const float* add_res_opt,
+    float* conv_hist_pool, size_t hist_slot_stride_floats, size_t hist_layer_offset_floats,
+    const int32_t* d_slot_ids, float* out, int B, int channels, int n_heads_dyn,
+    int update_hist, inkling_stream_t stream
+) {
+    if (!cur_in || !w_static || !conv_hist_pool || !d_slot_ids || !out || B <= 0 || channels <= 0) return -1;
+    if (dyn_taps_opt != nullptr && (n_heads_dyn <= 0 || (channels % n_heads_dyn) != 0)) return -1;
+    const int head_dim_dyn = dyn_taps_opt ? (channels / n_heads_dyn) : 1;
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    hipLaunchKernelGGL(k_inkling_sconv_residual_batched, dim3((channels + 255) / 256, B), dim3(256), 0, st,
+        cur_in, w_static, w_type, dyn_taps_opt, add_res_opt, conv_hist_pool,
+        hist_slot_stride_floats, hist_layer_offset_floats, d_slot_ids, out,
+        B, channels, n_heads_dyn, head_dim_dyn, update_hist);
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int inkling_attn_prep_and_store_paged(
+    const float* q_in, const float* k_raw_in, const float* v_raw_in, const float* r_in,
+    const float* q_clip_scale, const float* r_clip_scale,
+    const void* k_conv_w, const void* v_conv_w, int conv_w_type,
+    const float* k_dyn_taps_opt, const float* v_dyn_taps_opt,
+    float* k_conv_hist, float* v_conv_hist,
+    float* q_out, float* r_out, void* k_cache, void* v_cache,
+    const int32_t* d_block_table_opt,
+    int kv_type, int kv_cap, int is_swa, int M, int base_pos,
+    float qk_clip, float rel_clip, int log_scale_floor, float log_scale_alpha,
+    float rms_eps, int update_conv_hist, inkling_stream_t stream
+) {
+    if (d_block_table_opt == nullptr || is_swa != 0) {
+        return launch_attn_prep_impl(
+            q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+            k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+            k_conv_hist, v_conv_hist, q_out, r_out, k_cache, v_cache,
+            kv_type, kv_cap, is_swa, M, base_pos, nullptr,
+            qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps, update_conv_hist, stream);
+    }
+    if (!q_in || !k_raw_in || !v_raw_in || !r_in || !q_clip_scale || !r_clip_scale ||
+        !k_conv_w || !v_conv_w || !k_conv_hist || !v_conv_hist || !q_out || !r_out ||
+        !k_cache || !v_cache || M <= 0 || base_pos < 0) return -1;
+    if (kv_type != INKLING_KV_F16 && kv_type != INKLING_KV_Q8_0) return -1;
+
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const int inline_upd = (M == 1 && update_conv_hist) ? 1 : 0;
+
+    if (M > 8) {
+        const dim3 pgrid(INKLING_Q_HEADS + INKLING_KV_HEADS, (M + 7) / 8);
+        if (kv_type == INKLING_KV_F16) {
+            hipLaunchKernelGGL((k_inkling_attn_prep_and_store_prefill<INKLING_KV_F16, true>), pgrid, dim3(128), 0, st,
+                q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+                k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+                k_conv_hist, v_conv_hist, q_out, r_out, k_cache, v_cache,
+                kv_cap, is_swa, M, base_pos, qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps, d_block_table_opt);
+        } else {
+            hipLaunchKernelGGL((k_inkling_attn_prep_and_store_prefill<INKLING_KV_Q8_0, true>), pgrid, dim3(128), 0, st,
+                q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+                k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+                k_conv_hist, v_conv_hist, q_out, r_out, k_cache, v_cache,
+                kv_cap, is_swa, M, base_pos, qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps, d_block_table_opt);
+        }
+    } else {
+        const dim3 grid(INKLING_Q_HEADS + INKLING_KV_HEADS, M);
+        if (kv_type == INKLING_KV_F16) {
+            hipLaunchKernelGGL((k_inkling_attn_prep_and_store<INKLING_KV_F16, false, true>), grid, dim3(128), 0, st,
+                q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+                k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+                k_conv_hist, v_conv_hist, q_out, r_out, k_cache, v_cache,
+                kv_cap, is_swa, M, base_pos, nullptr, qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps, inline_upd, d_block_table_opt);
+        } else {
+            hipLaunchKernelGGL((k_inkling_attn_prep_and_store<INKLING_KV_Q8_0, false, true>), grid, dim3(128), 0, st,
+                q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,
+                k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,
+                k_conv_hist, v_conv_hist, q_out, r_out, k_cache, v_cache,
+                kv_cap, is_swa, M, base_pos, nullptr, qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps, inline_upd, d_block_table_opt);
+        }
+    }
+
+    if (M > 1 && update_conv_hist) {
+        const int kv_dim = INKLING_KV_HEADS * INKLING_HEAD_DIM;
+        hipLaunchKernelGGL(k_inkling_sconv_commit_batched, dim3((kv_dim + 255) / 256, 1), dim3(256), 0, st,
+                           k_conv_hist, k_raw_in, 1, kv_dim, size_t(3) * kv_dim, size_t(M) * kv_dim, M);
+        hipLaunchKernelGGL(k_inkling_sconv_commit_batched, dim3((kv_dim + 255) / 256, 1), dim3(256), 0, st,
+                           v_conv_hist, v_raw_in, 1, kv_dim, size_t(3) * kv_dim, size_t(M) * kv_dim, M);
+    }
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int inkling_attn_prep_and_store_batched(
+    const float* q_in, const float* k_raw_in, const float* v_raw_in, const float* r_in,
+    const float* q_clip_scale, const float* r_clip_scale,
+    const void* k_conv_w, const void* v_conv_w, int conv_w_type,
+    const float* k_dyn_taps_opt, const float* v_dyn_taps_opt,
+    float* kv_conv_hist_pool, size_t kv_hist_slot_stride_floats,
+    size_t k_hist_layer_off_floats, size_t v_hist_layer_off_floats,
+    float* q_out, float* r_out, void* k_cache_base, void* v_cache_base,
+    size_t cache_slot_stride_bytes, const int32_t* d_block_tables_opt, int max_pages_per_seq,
+    const int32_t* d_pos, const int32_t* d_slot_ids,
+    int kv_type, int kv_cap, int is_swa, int B,
+    float qk_clip, float rel_clip, int log_scale_floor, float log_scale_alpha,
+    float rms_eps, int update_conv_hist, inkling_stream_t stream
+) {
+    if (!q_in || !k_raw_in || !v_raw_in || !r_in || !q_clip_scale || !r_clip_scale ||
+        !k_conv_w || !v_conv_w || !kv_conv_hist_pool || !q_out || !r_out ||
+        !k_cache_base || !v_cache_base || !d_pos || !d_slot_ids || B <= 0) return -1;
+    if (kv_type != INKLING_KV_F16 && kv_type != INKLING_KV_Q8_0) return -1;
+    const bool is_paged = (d_block_tables_opt != nullptr && is_swa == 0);
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 grid(INKLING_Q_HEADS + INKLING_KV_HEADS, B);
+
+#define LAUNCH_PREP_BAT(KVT, PGD)                                                                  \
+    hipLaunchKernelGGL((k_inkling_attn_prep_and_store_batched<KVT, PGD>), grid, dim3(128), 0, st,  \
+        q_in, k_raw_in, v_raw_in, r_in, q_clip_scale, r_clip_scale,                                \
+        k_conv_w, v_conv_w, conv_w_type, k_dyn_taps_opt, v_dyn_taps_opt,                           \
+        kv_conv_hist_pool, kv_hist_slot_stride_floats, k_hist_layer_off_floats,                    \
+        v_hist_layer_off_floats, q_out, r_out, k_cache_base, v_cache_base,                         \
+        cache_slot_stride_bytes, d_block_tables_opt, max_pages_per_seq, d_pos, d_slot_ids,         \
+        kv_cap, is_swa, B, qk_clip, rel_clip, log_scale_floor, log_scale_alpha, rms_eps,           \
+        update_conv_hist)
+
+    if (kv_type == INKLING_KV_F16) {
+        if (is_paged) LAUNCH_PREP_BAT(INKLING_KV_F16, true);
+        else          LAUNCH_PREP_BAT(INKLING_KV_F16, false);
+    } else {
+        if (is_paged) LAUNCH_PREP_BAT(INKLING_KV_Q8_0, true);
+        else          LAUNCH_PREP_BAT(INKLING_KV_Q8_0, false);
+    }
+#undef LAUNCH_PREP_BAT
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int inkling_flash_attn_paged(
+    const float* q, const float* r, const float* rel_bias, const float* sinks,
+    const float* gate_opt, const void* k_cache, const void* v_cache,
+    const int32_t* d_block_table_opt,
+    float* attn_out, void* workspace_opt, size_t workspace_bytes,
+    int kv_type, int kv_cap, int is_swa, int swa_window, int n_extent,
+    int M, int base_pos, inkling_stream_t stream
+) {
+    if (d_block_table_opt == nullptr || is_swa != 0) {
+        return inkling_flash_attn(
+            q, r, rel_bias, sinks, gate_opt, k_cache, v_cache, attn_out,
+            workspace_opt, workspace_bytes, kv_type, kv_cap, is_swa, swa_window, n_extent,
+            M, base_pos, stream);
+    }
+    if (!q || !r || !rel_bias || !sinks || !k_cache || !v_cache || !attn_out || M <= 0 || base_pos < 0) return -1;
+    if (kv_type != INKLING_KV_F16 && kv_type != INKLING_KV_Q8_0) return -1;
+    auto st = reinterpret_cast<hipStream_t>(stream);
+
+    if (M > 8) {
+        const dim3 grid((M + 15) / 16, INKLING_KV_HEADS);
+        if (kv_type == INKLING_KV_F16) {
+            hipLaunchKernelGGL((k_inkling_flash_attn_prefill_wmma<INKLING_KV_F16, true>), grid, dim3(96), 0, st,
+                q, r, rel_bias, sinks, gate_opt, k_cache, v_cache, attn_out,
+                kv_cap, is_swa, swa_window, n_extent, M, base_pos, d_block_table_opt);
+        } else {
+            hipLaunchKernelGGL((k_inkling_flash_attn_prefill_wmma<INKLING_KV_Q8_0, true>), grid, dim3(96), 0, st,
+                q, r, rel_bias, sinks, gate_opt, k_cache, v_cache, attn_out,
+                kv_cap, is_swa, swa_window, n_extent, M, base_pos, d_block_table_opt);
+        }
+        return (hipGetLastError() == hipSuccess) ? 0 : -2;
+    }
+
+    const int eff_kv = base_pos + M;
+    int n_splits = 1;
+    if (workspace_opt != nullptr && workspace_bytes >= inkling_flash_attn_workspace_bytes(M)) {
+        if (eff_kv <= 1024)      n_splits = 8;
+        else if (eff_kv < 4096)  n_splits = 16;
+        else if (eff_kv < 16384) n_splits = 32;
+        else                     n_splits = INKLING_ATTN_MAX_SPLITS;
+    }
+
+    float* split_ml = nullptr;
+    float* split_o  = nullptr;
+    if (n_splits > 1) {
+        const size_t n_sp_total = size_t(M) * INKLING_Q_HEADS * INKLING_ATTN_MAX_SPLITS;
+        const size_t ml_bytes = ((n_sp_total * 2 * sizeof(float) + 255) & ~size_t(255));
+        split_ml = static_cast<float*>(workspace_opt);
+        split_o  = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace_opt) + ml_bytes);
+    }
+
+    const dim3 grid(INKLING_KV_HEADS, 1, n_splits);
+#define LAUNCH_FA_PAGED(KVT, MT)                                                                         \
+    hipLaunchKernelGGL((k_inkling_flash_attn_decode_splitk<KVT, MT, false, true>), grid, dim3(96), 0, st,\
+        q, r, rel_bias, sinks, gate_opt, k_cache, v_cache, attn_out, split_ml, split_o,                  \
+        kv_cap, is_swa, swa_window, n_extent, M, base_pos, nullptr, n_splits, d_block_table_opt)
+
+    if (kv_type == INKLING_KV_F16) {
+        if (M == 1)      LAUNCH_FA_PAGED(INKLING_KV_F16, 1);
+        else if (M <= 4) LAUNCH_FA_PAGED(INKLING_KV_F16, 4);
+        else             LAUNCH_FA_PAGED(INKLING_KV_F16, 8);
+    } else {
+        if (M == 1)      LAUNCH_FA_PAGED(INKLING_KV_Q8_0, 1);
+        else if (M <= 4) LAUNCH_FA_PAGED(INKLING_KV_Q8_0, 4);
+        else             LAUNCH_FA_PAGED(INKLING_KV_Q8_0, 8);
+    }
+#undef LAUNCH_FA_PAGED
+
+    if (n_splits > 1) {
+        hipLaunchKernelGGL(k_inkling_flash_attn_splitk_reduce, dim3(INKLING_Q_HEADS, M), dim3(128), 0, st,
+            split_ml, split_o, gate_opt, attn_out, n_splits);
+    }
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+int inkling_flash_attn_batched(
+    const float* q, const float* r, const float* rel_bias, const float* sinks,
+    const float* gate_opt, const void* k_cache_base, const void* v_cache_base,
+    size_t cache_slot_stride_bytes, const int32_t* d_block_tables_opt, int max_pages_per_seq,
+    const int32_t* d_pos, const int32_t* d_slot_ids,
+    float* attn_out, void* workspace_opt, size_t workspace_bytes,
+    int kv_type, int kv_cap, int is_swa, int swa_window, int n_extent,
+    int B, int fixed_n_splits, inkling_stream_t stream
+) {
+    if (!q || !r || !rel_bias || !sinks || !k_cache_base || !v_cache_base || !d_pos || !d_slot_ids ||
+        !attn_out || B <= 0 || B > 8) return -1;
+    if (kv_type != INKLING_KV_F16 && kv_type != INKLING_KV_Q8_0) return -1;
+    if (fixed_n_splits < 1 || fixed_n_splits > INKLING_ATTN_MAX_SPLITS) return -1;
+
+    int eff_splits = fixed_n_splits;
+    if (B == 1 && eff_splits < 8 && workspace_opt != nullptr &&
+        workspace_bytes >= inkling_flash_attn_workspace_bytes(B)) {
+        eff_splits = 8;
+    }
+    if (eff_splits > 1 && (!workspace_opt || workspace_bytes < inkling_flash_attn_workspace_bytes(B))) {
+        return -1;
+    }
+
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    float* split_ml = nullptr;
+    float* split_o  = nullptr;
+    if (eff_splits > 1) {
+        const size_t n_sp_total = size_t(B) * INKLING_Q_HEADS * INKLING_ATTN_MAX_SPLITS;
+        const size_t ml_bytes = ((n_sp_total * 2 * sizeof(float) + 255) & ~size_t(255));
+        split_ml = static_cast<float*>(workspace_opt);
+        split_o  = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace_opt) + ml_bytes);
+    }
+
+    const bool is_paged = (d_block_tables_opt != nullptr && is_swa == 0);
+    const dim3 grid(INKLING_KV_HEADS, B, eff_splits);
+#define LAUNCH_FA_BAT(KVT, PGD)                                                                       \
+    hipLaunchKernelGGL((k_inkling_flash_attn_decode_batched<KVT, PGD>), grid, dim3(96), 0, st,        \
+        q, r, rel_bias, sinks, gate_opt, k_cache_base, v_cache_base, cache_slot_stride_bytes,         \
+        d_block_tables_opt, max_pages_per_seq, d_pos, d_slot_ids, attn_out, split_ml, split_o,        \
+        kv_cap, is_swa, swa_window, n_extent, B, eff_splits)
+
+    if (kv_type == INKLING_KV_F16) {
+        if (is_paged) LAUNCH_FA_BAT(INKLING_KV_F16, true);
+        else          LAUNCH_FA_BAT(INKLING_KV_F16, false);
+    } else {
+        if (is_paged) LAUNCH_FA_BAT(INKLING_KV_Q8_0, true);
+        else          LAUNCH_FA_BAT(INKLING_KV_Q8_0, false);
+    }
+#undef LAUNCH_FA_BAT
+
+    if (eff_splits > 1) {
+        hipLaunchKernelGGL(k_inkling_flash_attn_splitk_reduce, dim3(INKLING_Q_HEADS, B), dim3(128), 0, st,
             split_ml, split_o, gate_opt, attn_out, eff_splits);
     }
     return (hipGetLastError() == hipSuccess) ? 0 : -2;

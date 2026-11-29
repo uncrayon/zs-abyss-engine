@@ -450,6 +450,7 @@ impl FlashNextDraftWeights {
 #[derive(Clone)]
 pub struct DFlash2SwaSnapshot {
     pub inject_pos: i32,
+    pub ring_write_pos: i32,
     pub valid_len: usize,
     pub swa_k: Vec<Vec<u8>>,
     pub swa_v: Vec<Vec<u8>>,
@@ -787,6 +788,9 @@ pub fn build_greedy_linear_chain(
 /// GPU-resident executor for the 5-layer Flash-Next DFlash2 drafter.
 pub struct FlashNextDFlash2Executor {
     pub inject_pos: i32,
+    /// Contiguous ring-buffer write cursor (`0..`), decoupled from `inject_pos` so skipping an
+    /// evicted/Radix-cached prefix writes densely starting at ring slot `0` with zero empty holes.
+    pub ring_write_pos: i32,
     /// Number of contiguous recent positions populated in `swa_k`/`swa_v` (`0..=DRAFT_SWA_WINDOW`).
     /// Reset to `0` by `skip_evicted_prefix`; a checkpoint SWA snapshot is only valid when
     /// `is_swa_complete()` holds (prevents zero-filled holes on 250K mid-prefill rollback!).
@@ -889,6 +893,7 @@ impl FlashNextDFlash2Executor {
                 .unwrap_or(false);
             let exec = Self {
                 inject_pos: 0,
+                ring_write_pos: 0,
                 valid_len: 0,
                 kv_is_f16,
                 mask_token_id: mask_id,
@@ -947,17 +952,20 @@ impl FlashNextDFlash2Executor {
             self.swa_v[il].zero_async(stream)?;
         }
         self.inject_pos = 0;
+        self.ring_write_pos = 0;
         self.valid_len = 0;
         Ok(())
     }
 
     /// Advances `inject_pos` for early prompt tokens that will be overwritten by the 2048-token
     /// SWA window anyway, keeping RoPE positions 100% aligned with `target_exec.n_past`.
-    /// Resets `valid_len` to `0` so partial/gapped SWA rings are never snapshotted into checkpoints.
+    /// Resets `ring_write_pos` and `valid_len` to `0` so subsequent injected features populate
+    /// ring slots `0..valid_len` contiguously without empty holes!
     #[inline]
     pub fn skip_evicted_prefix(&mut self, n_tokens: usize) {
         if n_tokens > 0 {
             self.inject_pos += n_tokens as i32;
+            self.ring_write_pos = 0;
             self.valid_len = 0;
         }
     }
@@ -983,6 +991,7 @@ impl FlashNextDFlash2Executor {
         stream.sync()?;
         Ok(DFlash2SwaSnapshot {
             inject_pos: self.inject_pos,
+            ring_write_pos: self.ring_write_pos,
             valid_len: self.valid_len,
             swa_k,
             swa_v,
@@ -1002,6 +1011,7 @@ impl FlashNextDFlash2Executor {
             self.swa_v[il].copy_from_host_async(&snap.swa_v[il], stream)?;
         }
         self.inject_pos = snap.inject_pos;
+        self.ring_write_pos = snap.ring_write_pos;
         self.valid_len = snap.valid_len;
         stream.sync()?;
         Ok(())
@@ -1034,6 +1044,7 @@ impl FlashNextDFlash2Executor {
                 let chunk = (n_tokens - offset).min(MAX_INJECT_CHUNK);
                 let c_i32 = chunk as i32;
                 let base_pos = self.inject_pos;
+                let ring_pos = self.ring_write_pos;
                 let feat_chunk_ptr = unsafe { d_features.add(offset * DRAFT_FC_IN_DIM) };
 
                 // 1. fc projection: [c, 12800] -> [c, 2560]
@@ -1176,7 +1187,7 @@ impl FlashNextDFlash2Executor {
                                 self.kv_is_f16,
                                 c_i32,
                                 base_pos,
-                                base_pos,
+                                ring_pos,
                                 DRAFT_SWA_WINDOW as i32,
                                 self.rope_theta,
                                 eps,
@@ -1188,6 +1199,7 @@ impl FlashNextDFlash2Executor {
                 }
 
                 self.inject_pos += c_i32;
+                self.ring_write_pos += c_i32;
                 self.valid_len = (self.valid_len + chunk).min(DRAFT_SWA_WINDOW);
                 offset += chunk;
             }
@@ -1238,7 +1250,7 @@ impl FlashNextDFlash2Executor {
             let st = stream.raw();
             let eps = draft_weights.spec.rms_eps;
             let base_pos = self.inject_pos;
-            let swa_len = (self.inject_pos.max(0) as usize).min(DRAFT_SWA_WINDOW) as i32;
+            let swa_len = self.valid_len.min(DRAFT_SWA_WINDOW) as i32;
             let m8 = DRAFT_BLOCK_SIZE as i32;
 
             for il in 0..DRAFT_N_LAYERS {
@@ -1802,6 +1814,7 @@ mod tests {
     fn test_dflash2_swa_snapshot_completeness_guard() {
         let mk = |inject_pos: i32, valid_len: usize| DFlash2SwaSnapshot {
             inject_pos,
+            ring_write_pos: valid_len as i32,
             valid_len,
             swa_k: Vec::new(),
             swa_v: Vec::new(),

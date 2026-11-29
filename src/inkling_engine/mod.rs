@@ -35,6 +35,7 @@ use crate::inkling_engine::target::{
     InklingTargetExecutor, DEFAULT_INKLING_EXTRACT_LAYERS, MAX_VERIFY_M,
 };
 use crate::openai_json::JsonValue;
+use crate::paged_kv::KV_PAGE_SIZE;
 use crate::quant::KvCacheType;
 use crate::qwen38_engine::{
     common_prefix_len, hash_tokens, plan_checkpoint_positions, Qwen38GenerateOptions,
@@ -44,12 +45,17 @@ use crate::qwen38_engine::{
 use crate::sampler::{
     verify_speculative_tree_rejection_ext, ExtendedSamplingParams, PhiloxRng, SamplingParams,
 };
+use crate::scheduler::{
+    B1DecodeStepResult, B1SpecStepResult, BackendMetadata, BatchedDecodeItem,
+    BatchedDecodeStepResult, ContinuousBatchBackend,
+};
 use crate::server::{
     BenchRequestOptions, ServerEngine, ServerGenerationOutput, ServerStopReason,
 };
 use crate::tokenizer::{ReasoningEffort, Utf8StreamDecoder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub use drafter::{
@@ -829,6 +835,10 @@ pub struct InklingEngineConfig {
     pub top_k: u32,
     pub repeat_penalty: f32,
     pub repeat_last_n: usize,
+    /// Continuous-batching paged KV pool mode (`--serve`).
+    pub paged_serve_mode: bool,
+    pub max_seqs: usize,
+    pub kv_pool_gb: f64,
 }
 
 impl InklingEngineConfig {
@@ -854,6 +864,9 @@ impl InklingEngineConfig {
             top_k: 0,
             repeat_penalty: 1.0,
             repeat_last_n: 64,
+            paged_serve_mode: false,
+            max_seqs: 8,
+            kv_pool_gb: 32.0,
         }
     }
 }
@@ -1047,11 +1060,16 @@ pub struct InklingEngine {
     stream: HipStream,
     pub draft_weights: Option<InklingDraftWeights>,
     pub weights: InklingWeights,
-    pub tokenizer: InklingTokenizer,
+    pub tokenizer: Arc<InklingTokenizer>,
     pub active_tokens: Vec<u32>,
     checkpoints: InklingCheckpointStore,
     draft_synced: bool,
+    worker_device_bound: bool,
 }
+
+// Safety: `InklingEngine` is exclusively owned by a single GPU thread (never `Sync`), and
+// ROCm HIP contexts are process-global with `set_device(device_id)` bound on worker start.
+unsafe impl Send for InklingEngine {}
 
 impl Drop for InklingEngine {
     fn drop(&mut self) {
@@ -1086,7 +1104,7 @@ impl InklingEngine {
                 cfg.model_path.display()
             ));
         }
-        let tokenizer = InklingTokenizer::from_gguf(multi.primary())?;
+        let tokenizer = Arc::new(InklingTokenizer::from_gguf(multi.primary())?);
         let weights = InklingWeights::from_multi_gguf(multi)?;
         let stream = HipStream::new()?;
         let ev_finish_start = HipEvent::new()?;
@@ -1102,18 +1120,46 @@ impl InklingEngine {
             (None, None, DEFAULT_INKLING_EXTRACT_LAYERS.to_vec())
         };
 
-        let target_exec = InklingTargetExecutor::new(
-            &weights,
-            cfg.ctx_size,
-            cfg.kv_type,
-            extract_steps,
-            &stream,
-        )?;
+        let target_exec = if cfg.paged_serve_mode {
+            let num_kv_pages = InklingTargetExecutor::pages_for_kv_pool_gb(
+                &weights.spec,
+                cfg.kv_type,
+                cfg.kv_pool_gb,
+                cfg.ctx_size,
+            )?;
+            InklingTargetExecutor::new_paged_pool(
+                &weights,
+                cfg.ctx_size,
+                cfg.kv_type,
+                cfg.max_seqs,
+                num_kv_pages,
+                extract_steps,
+                &stream,
+            )?
+        } else {
+            InklingTargetExecutor::new(
+                &weights,
+                cfg.ctx_size,
+                cfg.kv_type,
+                extract_steps,
+                &stream,
+            )?
+        };
         stream.sync()?;
 
         let reg_mib = weights.resident.total_registered_bytes() / (1024 * 1024);
         let exec_mib = target_exec.gpu_alloc_bytes() / (1024 * 1024);
         let sconv_kb = target_exec.sconv_snapshot_bytes() / 1024;
+        let paged_info = if target_exec.is_paged_pool {
+            format!(
+                " | paged_pool=on (slots={}, pages={} [{} tok])",
+                target_exec.max_slots,
+                target_exec.num_kv_pages,
+                target_exec.num_kv_pages * KV_PAGE_SIZE,
+            )
+        } else {
+            String::new()
+        };
         let draft_info = match (&draft_weights, &draft_exec) {
             (Some(dw), Some(de)) => format!(
                 " | dflash2={} ({}L, M={}{}, w={} MiB, swa={} MiB)",
@@ -1129,7 +1175,7 @@ impl InklingEngine {
         let checkpoints = InklingCheckpointStore::new(cfg.cache_ram_mib);
 
         eprintln!(
-            "[inkling] ready in {:.2}s | device=\"{}\" | arch={} ({}L -> {} visits) | kv={} ctx={} graph={} | {}: gpu_weights={} MiB, exec={} MiB (sconv={} KiB){} | shards={} tensors={}",
+            "[inkling] ready in {:.2}s | device=\"{}\" | arch={} ({}L -> {} visits) | kv={} ctx={} graph={}{} | {}: gpu_weights={} MiB, exec={} MiB (sconv={} KiB){} | shards={} tensors={}",
             t_load.elapsed().as_secs_f64(),
             dev_info.device_name,
             weights.spec.arch,
@@ -1138,6 +1184,7 @@ impl InklingEngine {
             cfg.kv_type.as_str(),
             cfg.ctx_size,
             if target_exec.hip_graph_enabled() { "on" } else { "off" },
+            paged_info,
             weights.resident.residency_mode_label(),
             reg_mib,
             exec_mib,
@@ -1162,7 +1209,17 @@ impl InklingEngine {
             active_tokens: Vec::new(),
             checkpoints,
             draft_synced: true,
+            worker_device_bound: false,
         })
+    }
+
+    #[inline]
+    fn ensure_worker_device(&mut self) -> Result<(), String> {
+        if !self.worker_device_bound {
+            set_device(self.cfg.device_id)?;
+            self.worker_device_bound = true;
+        }
+        Ok(())
     }
 
     pub fn set_kv_type(&mut self, kv_type: KvCacheType) -> Result<(), String> {
@@ -2163,6 +2220,351 @@ impl ServerEngine for InklingEngine {
     }
 }
 
+impl ContinuousBatchBackend for InklingEngine {
+    fn metadata(&self) -> BackendMetadata {
+        BackendMetadata {
+            ctx_size: self.target_exec.ctx_size,
+            max_slots: self.target_exec.max_slots,
+            vocab_size: self.weights.spec.vocab_unpadded,
+            num_kv_pages: self.target_exec.num_kv_pages,
+            model_path_display: self.cfg.model_path.display().to_string(),
+            aliases: self.cfg.aliases.clone(),
+            kv_type: self.cfg.kv_type,
+            default_sampling: ExtendedSamplingParams {
+                temperature: self.cfg.sampling.temperature,
+                top_p: self.cfg.sampling.top_p,
+                top_k: self.cfg.top_k,
+                p_min: 0.0,
+                repeat_penalty: self.cfg.repeat_penalty,
+                repeat_last_n: self.cfg.repeat_last_n,
+                use_rejection_sampling: self.cfg.sampling.use_rejection_sampling,
+            },
+            default_seed: self.cfg.seed,
+            reasoning_effort: self.cfg.reasoning_effort,
+            is_inkling_chat: true,
+            inkling_reasoning_effort: self.cfg.inkling_effort,
+            supports_dflash2: self.draft_exec.is_some() && self.draft_weights.is_some(),
+        }
+    }
+
+    fn thread_safe_encoder(&self) -> Option<Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>> {
+        let tok = Arc::clone(&self.tokenizer);
+        Some(Arc::new(move |text: &str| tok.encode(text)))
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.tokenizer.encode(text)
+    }
+
+    fn is_eog(&self, token_id: u32) -> bool {
+        self.tokenizer.is_eog(token_id)
+    }
+
+    fn decode_token_bytes(&self, token_id: u32, out: &mut Vec<u8>) {
+        self.tokenizer.decode_token_bytes_for_chat(token_id, out);
+    }
+
+    fn requires_recurrent_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn reset_slot(&mut self, slot_id: usize) -> Result<(), String> {
+        self.ensure_worker_device()?;
+        self.target_exec.reset_slot(slot_id, &self.stream)
+    }
+
+    fn snapshot_slot(&self, slot_id: usize, pos_tokens: usize) -> Result<Vec<u8>, String> {
+        self.target_exec
+            .snapshot_slot_compact(slot_id, pos_tokens, &self.stream)
+    }
+
+    fn restore_slot(&mut self, slot_id: usize, data: &[u8]) -> Result<(), String> {
+        self.ensure_worker_device()?;
+        self.target_exec
+            .restore_slot_compact(slot_id, data, &self.stream)?;
+        Ok(())
+    }
+
+    fn invalidate_drafter(&mut self) {
+        if self.ensure_worker_device().is_ok() {
+            if let Some(ref mut de) = self.draft_exec {
+                let _ = de.reset(&self.stream);
+            }
+        }
+        self.draft_synced = false;
+    }
+
+    fn prefill_chunk_paged(
+        &mut self,
+        slot_id: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        want_logits: bool,
+        capture_draft_features: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        self.ensure_worker_device()?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let use_draft =
+            capture_draft_features && self.draft_exec.is_some() && self.draft_weights.is_some();
+        let max_sub = self.target_exec.max_paged_prefill_chunk();
+        let mut off = 0usize;
+        let mut final_logits = None;
+
+        while off < tokens.len() {
+            let sub_len = (tokens.len() - off).min(max_sub);
+            let is_last = off + sub_len == tokens.len();
+            let sub_pos = start_pos + off;
+            let logits = self.target_exec.forward_prefill_chunk_paged(
+                &self.weights,
+                slot_id,
+                &tokens[off..off + sub_len],
+                sub_pos,
+                block_table,
+                want_logits && is_last,
+                use_draft,
+                &self.stream,
+            )?;
+            if use_draft {
+                if let (Some(d_weights), Some(d_exec)) =
+                    (self.draft_weights.as_ref(), self.draft_exec.as_mut())
+                {
+                    let cur_inj = d_exec.inject_pos.max(0) as usize;
+                    if cur_inj != sub_pos {
+                        if sub_pos > cur_inj {
+                            d_exec.skip_evicted_prefix(sub_pos - cur_inj);
+                        } else {
+                            d_exec.reset(&self.stream)?;
+                            if sub_pos > 0 {
+                                d_exec.skip_evicted_prefix(sub_pos);
+                            }
+                        }
+                    }
+                    d_exec.inject_features_gpu(
+                        d_weights,
+                        self.target_exec.captured_features_ptr(),
+                        sub_len,
+                        &self.stream,
+                    )?;
+                    self.draft_synced = true;
+                }
+            }
+            if is_last {
+                final_logits = logits;
+            }
+            off += sub_len;
+        }
+        Ok(final_logits)
+    }
+
+    fn step_b1_speculative_paged(
+        &mut self,
+        slot_id: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        recent_tokens: &[u32],
+        rng: &mut PhiloxRng,
+    ) -> Result<B1SpecStepResult, String> {
+        self.ensure_worker_device()?;
+        let drafter_ready = match (&self.draft_weights, &self.draft_exec) {
+            (Some(_), Some(de)) => {
+                de.inject_pos.max(0) as usize == anchor_pos && de.valid_len > 0
+            }
+            _ => false,
+        };
+        if !drafter_ready {
+            let dec = self.step_b1_decode_paged(
+                slot_id,
+                anchor_token,
+                anchor_pos,
+                block_table,
+                sampling,
+                recent_tokens,
+                rng,
+            )?;
+            return Ok(B1SpecStepResult {
+                emitted_tokens: vec![dec.token],
+                target_ms: dec.target_ms,
+                ..Default::default()
+            });
+        }
+
+        let max_by_bt = (block_table.len() * KV_PAGE_SIZE).saturating_sub(anchor_pos);
+        let max_by_ctx = self.target_exec.ctx_size.saturating_sub(anchor_pos);
+        let round_max_len = self
+            .cfg
+            .draft_len
+            .clamp(1, MAX_VERIFY_M)
+            .min(max_by_bt)
+            .min(max_by_ctx)
+            .max(1);
+        let adaptive_min_len = if self.cfg.adaptive_draft {
+            Some(DEFAULT_ADAPTIVE_MIN_LEN.min(round_max_len))
+        } else {
+            None
+        };
+
+        let t_draft = Instant::now();
+        let chain = if round_max_len == 1 {
+            InklingDraftLinearChain::single_anchor(anchor_token)
+        } else {
+            let d_weights = self.draft_weights.as_ref().unwrap();
+            let d_exec = self.draft_exec.as_mut().unwrap();
+            d_exec.draft_linear_chain(
+                anchor_token,
+                &self.weights,
+                d_weights,
+                round_max_len,
+                adaptive_min_len,
+                DEFAULT_ADAPTIVE_MIN_PROB,
+                &self.stream,
+            )?
+        };
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_target = Instant::now();
+        let fast_gpu_greedy = sampling.is_fast_gpu_greedy();
+        let verify_out = self.target_exec.forward_verify_linear_paged(
+            &self.weights,
+            slot_id,
+            &chain.tokens,
+            anchor_pos,
+            block_table,
+            true,
+            fast_gpu_greedy,
+            &self.stream,
+        )?;
+        let target_ms = t_target.elapsed().as_secs_f64() * 1000.0;
+
+        let t_fin = Instant::now();
+        let (accepted_drafts, bonus_token) = match verify_out {
+            InklingVerifyOutput::GreedyIds(argmax_ids) => {
+                let n_draft = chain.n_drafted();
+                let mut accepted = Vec::with_capacity(n_draft);
+                let mut bonus = argmax_ids[n_draft];
+                for k in 0..n_draft {
+                    if argmax_ids[k] == chain.tokens[k + 1] {
+                        accepted.push(chain.tokens[k + 1]);
+                    } else {
+                        bonus = argmax_ids[k];
+                        break;
+                    }
+                }
+                (accepted, bonus)
+            }
+            InklingVerifyOutput::FullLogits { m: _, mut logits } => {
+                let res = verify_speculative_tree_rejection_ext(
+                    &chain.nodes,
+                    &mut logits,
+                    self.weights.spec.vocab_unpadded,
+                    sampling,
+                    recent_tokens,
+                    rng,
+                );
+                let accepted: Vec<u32> = res.accepted_drafts.iter().map(|&(tok, _)| tok).collect();
+                (accepted, res.bonus_token)
+            }
+        };
+
+        let mut emitted_tokens = Vec::with_capacity(accepted_drafts.len() + 1);
+        let mut hit_eog = false;
+        for &tok in &accepted_drafts {
+            emitted_tokens.push(tok);
+            if self.tokenizer.is_eog(tok) {
+                hit_eog = true;
+                break;
+            }
+        }
+        if !hit_eog {
+            emitted_tokens.push(bonus_token);
+        }
+        let draft_n_accepted = if hit_eog {
+            emitted_tokens.len()
+        } else {
+            accepted_drafts.len()
+        };
+        let committed_len = emitted_tokens.len();
+
+        self.target_exec
+            .commit_verify_linear_slot(slot_id, committed_len, &self.stream)?;
+        {
+            let d_weights = self.draft_weights.as_ref().unwrap();
+            let d_exec = self.draft_exec.as_mut().unwrap();
+            d_exec.inject_features_gpu(
+                d_weights,
+                self.target_exec.captured_features_ptr(),
+                committed_len,
+                &self.stream,
+            )?;
+        }
+        let finish_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(B1SpecStepResult {
+            emitted_tokens,
+            draft_n: chain.n_drafted(),
+            draft_n_accepted,
+            draft_ms,
+            target_ms,
+            finish_ms,
+        })
+    }
+
+    fn step_b1_decode_paged(
+        &mut self,
+        slot_id: usize,
+        token: u32,
+        pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        recent_tokens: &[u32],
+        rng: &mut PhiloxRng,
+    ) -> Result<B1DecodeStepResult, String> {
+        self.ensure_worker_device()?;
+        let t0 = Instant::now();
+        let next_tok = self.target_exec.forward_decode_b1_paged(
+            &self.weights,
+            slot_id,
+            token,
+            pos,
+            block_table,
+            sampling,
+            recent_tokens,
+            rng,
+            false,
+            &self.stream,
+        )?;
+        Ok(B1DecodeStepResult {
+            token: next_tok,
+            target_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn step_batched_decode_paged(
+        &mut self,
+        items: &[BatchedDecodeItem<'_>],
+        recent_tokens: &[&[u32]],
+        rngs: &mut [&mut PhiloxRng],
+    ) -> Result<BatchedDecodeStepResult, String> {
+        self.ensure_worker_device()?;
+        let t0 = Instant::now();
+        let tokens = self.target_exec.forward_decode_batched_paged(
+            &self.weights,
+            items,
+            recent_tokens,
+            rngs,
+            &self.stream,
+        )?;
+        Ok(BatchedDecodeStepResult {
+            tokens,
+            target_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2309,6 +2711,7 @@ mod tests {
             draft_swa: if with_swa {
                 Some(InklingDFlash2SwaSnapshot {
                     inject_pos: n_past as i32,
+                    ring_write_pos: n_past as i32,
                     valid_len: n_past,
                     swa_k: vec![vec![0u8; 64]; 5],
                     swa_v: vec![vec![0u8; 64]; 5],

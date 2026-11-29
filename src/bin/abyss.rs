@@ -3,13 +3,17 @@ use abyss::engine::{
 };
 use abyss::flash_next_engine::{FlashNextEngine, FlashNextEngineConfig};
 use abyss::inkling_engine::{InklingEngine, InklingEngineConfig};
+use abyss::paged_kv::RadixKvConfig;
 use abyss::quant::KvCacheType;
 use abyss::qwen38_engine::{parse_prompt_ids_file, Qwen38Engine, Qwen38EngineConfig};
+use abyss::scheduler::SchedulerConfig;
 use abyss::server::{run_server, run_server_engine, ServerConfig};
+use abyss::serving::run_concurrent_server;
 use abyss::tokenizer::ReasoningEffort;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineChoice {
@@ -44,6 +48,11 @@ fn main() {
     let mut ppl_ctx: Option<usize> = None;
     let mut ctx_size_explicit = false;
     let mut cache_ram_explicit = false;
+    let mut cli_max_seqs: usize = 8;
+    let mut cli_kv_pool_gb: Option<f64> = None;
+    let mut cli_ram_checkpoint_gb: Option<f64> = None;
+    let mut cli_prefill_chunk: usize = 512;
+    let mut cli_cache_idle_ttl_secs: u64 = 300;
     let mut ple_in_ram = env::var("ABYSS_PLE_IN_RAM")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -298,6 +307,40 @@ fn main() {
                     srv_cfg.port = v.parse().unwrap_or(18080);
                 }
             }
+            "--max-seqs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cli_max_seqs = v.parse::<usize>().unwrap_or(8).clamp(1, 8);
+                }
+            }
+            "--kv-pool-gb" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if let Ok(gb) = v.parse::<f64>() {
+                        cli_kv_pool_gb = Some(gb.max(1.0));
+                    }
+                }
+            }
+            "--ram-checkpoint-gb" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if let Ok(gb) = v.parse::<f64>() {
+                        cli_ram_checkpoint_gb = Some(gb.max(0.0));
+                    }
+                }
+            }
+            "--prefill-chunk" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cli_prefill_chunk = v.parse::<usize>().unwrap_or(512).clamp(64, 2048);
+                }
+            }
+            "--cache-idle-ttl" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cli_cache_idle_ttl_secs = v.parse::<u64>().unwrap_or(300).max(5);
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -358,6 +401,11 @@ fn main() {
         if let Some(rp) = cli_repeat_penalty {
             ink_cfg.repeat_penalty = rp;
         }
+        if serve_mode {
+            ink_cfg.paged_serve_mode = true;
+            ink_cfg.max_seqs = cli_max_seqs;
+            ink_cfg.kv_pool_gb = cli_kv_pool_gb.unwrap_or(32.0);
+        }
         if let Some(ref ppl_path) = ppl_file {
             let eval_ctx = ppl_ctx.unwrap_or(if ctx_size_explicit { cfg.ctx_size } else { 2048 });
             if !ctx_size_explicit || ink_cfg.ctx_size < eval_ctx {
@@ -391,7 +439,26 @@ fn main() {
         };
 
         if serve_mode {
-            if let Err(e) = run_server_engine(&mut engine, &srv_cfg) {
+            let ram_ckpt_bytes = if let Some(gb) = cli_ram_checkpoint_gb {
+                (gb * (1024.0 * 1024.0 * 1024.0)) as usize
+            } else if cache_ram_explicit {
+                cfg.cache_ram_mib.saturating_mul(1024 * 1024)
+            } else {
+                4 * 1024 * 1024 * 1024
+            };
+            let sched_cfg = SchedulerConfig {
+                max_running_seqs: engine.target_exec.max_slots,
+                prefill_chunk_tokens: cli_prefill_chunk,
+                kv_config: RadixKvConfig {
+                    num_pages: engine.target_exec.num_kv_pages,
+                    short_leaf_ttl: Duration::from_secs(cli_cache_idle_ttl_secs),
+                    deep_branch_ttl: Duration::from_secs(cli_cache_idle_ttl_secs.saturating_mul(3)),
+                    ram_checkpoint_max_bytes: ram_ckpt_bytes,
+                    ..RadixKvConfig::default()
+                },
+                ..SchedulerConfig::default()
+            };
+            if let Err(e) = run_concurrent_server(engine, &srv_cfg, sched_cfg) {
                 eprintln!("server error: {}", e);
                 std::process::exit(1);
             }
@@ -494,6 +561,11 @@ fn main() {
         if let Some(rp) = cli_repeat_penalty {
             fn_cfg.repeat_penalty = rp;
         }
+        if serve_mode {
+            fn_cfg.paged_serve_mode = true;
+            fn_cfg.max_seqs = cli_max_seqs;
+            fn_cfg.kv_pool_gb = cli_kv_pool_gb.unwrap_or(18.0);
+        }
         if let Some(ref ppl_path) = ppl_file {
             // In PPL mode, default ctx_size to ppl_ctx (512) if --ctx-size wasn't explicitly set
             // so we don't allocate a huge 262K KV cache for a 512-token PPL evaluation!
@@ -530,7 +602,26 @@ fn main() {
         };
 
         if serve_mode {
-            if let Err(e) = run_server_engine(&mut engine, &srv_cfg) {
+            let ram_ckpt_bytes = if let Some(gb) = cli_ram_checkpoint_gb {
+                (gb * (1024.0 * 1024.0 * 1024.0)) as usize
+            } else if cache_ram_explicit {
+                cfg.cache_ram_mib.saturating_mul(1024 * 1024)
+            } else {
+                3 * 1024 * 1024 * 1024
+            };
+            let sched_cfg = SchedulerConfig {
+                max_running_seqs: engine.target_exec.max_slots,
+                prefill_chunk_tokens: cli_prefill_chunk,
+                kv_config: RadixKvConfig {
+                    num_pages: engine.target_exec.num_kv_pages,
+                    short_leaf_ttl: Duration::from_secs(cli_cache_idle_ttl_secs),
+                    deep_branch_ttl: Duration::from_secs(cli_cache_idle_ttl_secs.saturating_mul(3)),
+                    ram_checkpoint_max_bytes: ram_ckpt_bytes,
+                    ..RadixKvConfig::default()
+                },
+                ..SchedulerConfig::default()
+            };
+            if let Err(e) = run_concurrent_server(engine, &srv_cfg, sched_cfg) {
                 eprintln!("server error: {}", e);
                 std::process::exit(1);
             }

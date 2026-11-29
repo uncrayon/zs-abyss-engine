@@ -1052,17 +1052,23 @@ impl PleTable {
 
     /// Fast CPU gather + dequantize of `row_indices` (`M * n_heads` rows) into
     /// `dst[..row_indices.len() * head_dim]`.
-    /// For decode (`M <= 8`, `<= 128` rows) runs serially with zero thread overhead;
-    /// for prefill (`M > 8`, `> 128` rows) uses parallel NVMe fault + dequant threads
-    /// (up to QD=32) to eliminate the ~750 ms single-threaded cold-PLE stall!
+    /// - When PLE is NVMe-backed (`!ple_in_ram`): keeps `B=1` (`16` rows) serial with zero
+    ///   thread overhead, and fans out across parallel NVMe fault+dequant threads for
+    ///   batched decode `B=2..8` (`32..128` rows) and prefill (`M > 8`, up to QD=32)!
+    /// - When PLE is RAM-prefaulted (`ple_in_ram`): keeps `<= 128` rows serial and parallelizes prefill.
     pub fn gather_rows_into(&self, row_indices: &[u32], dst: &mut [f32]) {
         debug_assert!(dst.len() >= row_indices.len() * self.head_dim);
-        if row_indices.len() <= 128 {
+        let serial_thresh = if self.ple_in_ram { 128 } else { self.n_heads.max(16) };
+        if row_indices.len() <= serial_thresh {
             self.gather_rows_serial(row_indices, dst);
             return;
         }
         let head_dim = self.head_dim;
-        let n_threads = (row_indices.len() / 256).clamp(2, 32);
+        let n_threads = if self.ple_in_ram {
+            (row_indices.len() / 256).clamp(2, 32)
+        } else {
+            (row_indices.len() / self.n_heads.max(16)).clamp(2, 32)
+        };
         let chunk_rows = row_indices.len().div_ceil(n_threads);
         let out_slice = &mut dst[..row_indices.len() * head_dim];
         std::thread::scope(|s| {

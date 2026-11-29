@@ -381,6 +381,155 @@ int inkling_flash_attn_graph(
     inkling_stream_t stream
 );
 
+// ============================================================================
+// 7. Continuous Batching: Paged KV (page_size = 64) & Batched B <= 8 Kernels
+//    (Also serves zero-recapture B = 1 HIP Graph via fixed d_pos/d_slot/d_bt!)
+// ============================================================================
+
+// Batched M=1-per-sequence SConv + Residual across B <= 8 independent sequences.
+// Each sequence b indexes conv_hist_pool[d_slot_ids[b]] and shifts its history in-place iff update_hist != 0.
+int inkling_sconv_residual_batched(
+    const float* cur_in,            // [B, channels] FP32
+    const void* w_static,           // [channels, 4] in w_type
+    int w_type,
+    const float* dyn_taps_opt,      // optional [B, n_heads_dyn * 4] FP32
+    const float* add_res_opt,       // optional [B, channels] FP32
+    float* conv_hist_pool,          // [max_slots, hist_slot_stride_floats] FP32
+    size_t hist_slot_stride_floats, // floats between active slots in conv_hist_pool
+    size_t hist_layer_offset_floats,// offset of this layer's [3, channels] within a slot
+    const int32_t* d_slot_ids,      // [B] device slot indices in [0..max_slots-1]
+    float* out,                     // [B, channels] FP32
+    int B,
+    int channels,
+    int n_heads_dyn,
+    int update_hist,
+    inkling_stream_t stream
+);
+
+// Single-sequence Paged Full KV (page_size = 64) Attention Prep + KV Store (prefill M > 8 & verify M <= 8).
+// When d_block_table_opt != NULL && !is_swa, writes to slot = (d_block_table_opt[pos >> 6] << 6) | (pos & 63).
+int inkling_attn_prep_and_store_paged(
+    const float* q_in,
+    const float* k_raw_in,
+    const float* v_raw_in,
+    const float* r_in,
+    const float* q_clip_scale,
+    const float* r_clip_scale,
+    const void* k_conv_w,
+    const void* v_conv_w,
+    int conv_w_type,
+    const float* k_dyn_taps_opt,
+    const float* v_dyn_taps_opt,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    float* q_out,
+    float* r_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_block_table_opt, // [max_pages] device physical page IDs (Full layers only)
+    int kv_type,
+    int kv_cap,
+    int is_swa,
+    int M,
+    int base_pos,
+    float qk_clip,
+    float rel_clip,
+    int log_scale_floor,
+    float log_scale_alpha,
+    float rms_eps,
+    int update_conv_hist,
+    inkling_stream_t stream
+);
+
+// Batched B <= 8 (and B = 1 HIP Graph!) Attention Prep + Paged Full / Pooled SWA KV Store.
+int inkling_attn_prep_and_store_batched(
+    const float* q_in,                 // [B, 24 * 128] FP32
+    const float* k_raw_in,             // [B, 8 * 128] FP32
+    const float* v_raw_in,             // [B, 8 * 128] FP32
+    const float* r_in,                 // [B, 24 * 16] FP32
+    const float* q_clip_scale,         // [24, 128] FP32
+    const float* r_clip_scale,         // [24, 16] FP32
+    const void* k_conv_w,              // [1024, 4]
+    const void* v_conv_w,              // [1024, 4]
+    int conv_w_type,
+    const float* k_dyn_taps_opt,       // optional [B, 8 * 4]
+    const float* v_dyn_taps_opt,       // optional [B, 8 * 4]
+    float* kv_conv_hist_pool,          // [max_slots, kv_hist_slot_stride_floats] FP32
+    size_t kv_hist_slot_stride_floats, // floats per slot
+    size_t k_hist_layer_off_floats,    // offset of K [3, 1024] within slot
+    size_t v_hist_layer_off_floats,    // offset of V [3, 1024] within slot
+    float* q_out,                      // [B, 24, 128] FP32
+    float* r_out,                      // [B, 24, 16] FP32
+    void* k_cache_base,                // Full: layer base of paged pool; SWA: slot 0 layer base
+    void* v_cache_base,
+    size_t cache_slot_stride_bytes,    // 0 for Full (shared paged pool); bytes per slot for SWA
+    const int32_t* d_block_tables_opt, // [B, max_pages_per_seq] (Full layers only, NULL for SWA)
+    int max_pages_per_seq,
+    const int32_t* d_pos,              // [B] device positions
+    const int32_t* d_slot_ids,         // [B] device slot IDs
+    int kv_type,
+    int kv_cap,
+    int is_swa,
+    int B,
+    float qk_clip,
+    float rel_clip,
+    int log_scale_floor,
+    float log_scale_alpha,
+    float rms_eps,
+    int update_conv_hist,
+    inkling_stream_t stream
+);
+
+// Single-sequence Paged Full KV FlashAttention (prefill M > 8 & DFlash2 verify M <= 8).
+int inkling_flash_attn_paged(
+    const float* q,
+    const float* r,
+    const float* rel_bias,
+    const float* sinks,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_table_opt, // [max_pages] device physical page IDs (Full layers only)
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int kv_cap,
+    int is_swa,
+    int swa_window,
+    int n_extent,
+    int M,
+    int base_pos,
+    inkling_stream_t stream
+);
+
+// Batched B <= 8 (and B = 1 HIP Graph!) Paged Full / Pooled SWA FlashAttention Decode.
+int inkling_flash_attn_batched(
+    const float* q,                    // [B, 24, 128] FP32
+    const float* r,                    // [B, 24, 16] FP32
+    const float* rel_bias,             // [n_extent, 16] FP32
+    const float* sinks,                // [B, 24] FP32
+    const float* gate_opt,             // optional [B, 24, 128] FP32
+    const void* k_cache_base,          // Full: layer base of paged pool; SWA: slot 0 layer base
+    const void* v_cache_base,
+    size_t cache_slot_stride_bytes,    // 0 for Full; bytes per slot for SWA
+    const int32_t* d_block_tables_opt, // [B, max_pages_per_seq] (Full only, NULL for SWA)
+    int max_pages_per_seq,
+    const int32_t* d_pos,              // [B] device positions
+    const int32_t* d_slot_ids,         // [B] device slot IDs
+    float* attn_out,                   // [B, 24, 128] FP32
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int kv_cap,
+    int is_swa,
+    int swa_window,
+    int n_extent,
+    int B,
+    int fixed_n_splits,                // 1..INKLING_ATTN_MAX_SPLITS (explicit for graph & batch)
+    inkling_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

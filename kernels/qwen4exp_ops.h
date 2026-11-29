@@ -463,6 +463,209 @@ int qwen4_qsa_sparse_attn_graph(
     qwen4_stream_t stream
 );
 
+// ============================================================================
+// 6. Paged KV (page_size=64 -> 16 pooled indexer blocks/page) & Batched B<=8 APIs
+//    Unified across BOTH replayable B=1 HIP Graph (`graph_rest`) AND B=2..8 decode!
+// ============================================================================
+
+// Batched Layer-1 PLE gated injection + fused dilated Conv1D & hist shift for B=1..8 seqs.
+int qwen4_ple_forward_batched(
+    const float* hidden,           // [B, hc, n_embd] FP32
+    const float* ple_emb,          // [B, n_embd] FP32
+    const void* w_ple_key,         // [hc * n_embd, n_embd]
+    int key_type,
+    const void* w_ple_value,       // [n_embd, n_embd]
+    int val_type,
+    const float* w_norm_key,       // [hc * n_embd] FP32
+    const float* w_norm_query,     // [hc * n_embd] FP32
+    const float* w_norm_conv,      // [hc * n_embd] FP32
+    const void* w_conv1d,          // [hc * n_embd, kern]
+    int conv_w_type,
+    float* conv_hist_pool,         // [max_slots, hist, hc * n_embd] FP32
+    size_t hist_slot_stride_floats,
+    const int32_t* d_slot_ids,     // [B] active recurrent slot per seq
+    float* out_hc,                 // [B, hc, n_embd] FP32 (may alias hidden)
+    void* workspace,               // >= qwen4_ple_workspace_bytes(B, hc, n_embd)
+    int B,                         // 1..8
+    int hc,                        // 4
+    int n_embd,                    // 2560
+    int kern,                      // 4
+    int dilation,                  // 3
+    float eps,                     // 1e-6f
+    int update_hist,               // 1: mutate per-slot hist, 0: read-only
+    qwen4_stream_t stream
+);
+
+// Batched 36L Gated DeltaNet Conv1D + SiLU (1 independent token per seq, B=1..8).
+int qwen4_deltanet_conv1d_batched(
+    const float* qkv_mixed,        // [B, conv_dim] FP32
+    const float* conv_w,           // [conv_dim, 4] FP32
+    float* conv_hist_pool,         // [max_slots, 36, 3, conv_dim] FP32
+    size_t hist_slot_stride_floats,
+    size_t hist_layer_off_floats,
+    const int32_t* d_slot_ids,     // [B]
+    float* conv_out,               // [B, conv_dim] FP32
+    int conv_dim,                  // 10240
+    int B,                         // 1..8
+    int update_hist,
+    qwen4_stream_t stream
+);
+
+// Batched 36L Gated DeltaNet S-matrix recurrence + fused RMSNorm * sigmoid(z) (B=1..8).
+int qwen4_deltanet_decode_batched(
+    const float* conv_out,         // [B, 10240] FP32
+    const float* z_gate,           // [B, 6144] FP32 (nullable)
+    const float* alpha_raw,        // [B, 48] FP32
+    const float* beta_raw,         // [B, 48] FP32
+    const float* ssm_dt_bias,      // [48] FP32
+    const float* ssm_a,            // [48] FP32
+    const float* ssm_norm_w,       // [128] FP32
+    void* state_pool,              // [max_slots, 36, 48, 128, 128] FP32 or FP16
+    size_t state_slot_stride_bytes,
+    size_t state_layer_off_bytes,
+    const int32_t* d_slot_ids,     // [B]
+    int state_is_f16,              // 0 = FP32, 1 = FP16
+    float* core_out,               // [B, 6144] FP32
+    int B,                         // 1..8
+    float eps,                     // 1e-6f
+    int update_state,
+    qwen4_stream_t stream
+);
+
+// Single-sequence Paged QSA prep & store (prefill & speculative verify M >= 1).
+int qwen4_qsa_prep_and_store_paged(
+    const float* q_full,             // optional [M, 12288] FP32 (NULL -> indexer-only for Turbo4)
+    const float* k_in,               // [M, 512] FP32
+    const float* v_in,               // [M, 512] FP32
+    const float* q_norm_w,           // [256] FP32
+    const float* k_norm_w,           // [256] FP32
+    const int32_t* pos_4d,           // optional [M, 4]
+    float* q_rot_out,                // [M, 24, 256] FP32
+    float* gate_out,                 // [M, 24, 256] FP32
+    void* k_cache,                   // [num_pages * 64, 2, 256] F16 or Q8_0
+    void* v_cache,                   // [num_pages * 64, 2, 256] F16 or Q8_0
+    const int32_t* d_block_table,    // [num_seq_pages] physical page IDs
+    const float* q_idx_in,           // optional [M, 4, 128] FP32
+    const float* k_idx_raw_in,       // optional [M, 128] FP32
+    const float* idx_q_norm_w,       // optional [128] FP32
+    const float* idx_k_norm_w,       // optional [128] FP32
+    float* q_idx_rot_out,            // optional [M, 4, 128] FP32
+    void* k_idx_pooled_cache,        // optional [num_pages * 16, 128] F16 or Q8_0
+    float* k_idx_tail,               // optional [3, 128] FP32 (slot-specific tail)
+    int kv_type,
+    int idx_kv_type,
+    int M,
+    int base_pos,
+    float eps,
+    int update_tail,
+    qwen4_stream_t stream
+);
+
+// Batched B=1..8 Paged QSA prep & store (also serves replayable B=1 HIP Graph!).
+int qwen4_qsa_prep_and_store_batched(
+    const float* q_full,             // optional [B, 12288] FP32 (NULL -> indexer-only for Turbo4)
+    const float* k_in,               // [B, 512] FP32
+    const float* v_in,               // [B, 512] FP32
+    const float* q_norm_w,           // [256] FP32
+    const float* k_norm_w,           // [256] FP32
+    float* q_rot_out,                // [B, 24, 256] FP32
+    float* gate_out,                 // [B, 24, 256] FP32
+    void* k_cache,                   // [num_pages * 64, 2, 256] F16 or Q8_0
+    void* v_cache,                   // [num_pages * 64, 2, 256] F16 or Q8_0
+    const int32_t* d_block_tables,   // [B, max_pages_per_seq]
+    int max_pages_per_seq,
+    const int32_t* d_pos,            // [B] per-seq logical pos
+    const int32_t* d_slot_ids,       // [B] per-seq recurrent slot ID
+    const float* q_idx_in,           // optional [B, 4, 128] FP32
+    const float* k_idx_raw_in,       // optional [B, 128] FP32
+    const float* idx_q_norm_w,       // optional [128] FP32
+    const float* idx_k_norm_w,       // optional [128] FP32
+    float* q_idx_rot_out,            // optional [B, 4, 128] FP32
+    void* k_idx_pooled_cache,        // optional [num_pages * 16, 128] F16 or Q8_0
+    float* k_idx_tail_pool,          // optional [max_slots, 12, 3, 128] FP32
+    size_t tail_slot_stride_floats,
+    size_t tail_layer_off_floats,
+    int kv_type,
+    int idx_kv_type,
+    int B,                           // 1..8
+    float eps,
+    int update_tail,
+    qwen4_stream_t stream
+);
+
+// Single-sequence Paged Lightning Indexer Top-K (prefill & verify M >= 1).
+int qwen4_qsa_indexer_topk_paged(
+    const float* q_idx_rot,
+    const void* k_idx_pooled_cache,
+    const int32_t* d_block_table,
+    int32_t* out_selected_blocks,
+    int32_t* out_n_selected,
+    void* workspace,
+    int idx_kv_type,
+    int M,
+    int base_pos,
+    int top_k_blocks,
+    qwen4_stream_t stream
+);
+
+// Batched B=1..8 Paged Lightning Indexer Top-K (handles mixed short+long seqs & B=1 HIP Graph!).
+int qwen4_qsa_indexer_topk_batched(
+    const float* q_idx_rot,          // [B, 4, 128] FP32
+    const void* k_idx_pooled_cache,  // [num_pages * 16, 128]
+    const int32_t* d_block_tables,   // [B, max_pages_per_seq]
+    int max_pages_per_seq,
+    const int32_t* d_pos,            // [B]
+    int32_t* out_selected_blocks,    // [B, top_k_blocks]
+    int32_t* out_n_selected,         // [B]
+    void* workspace,                 // >= B * score_row_stride * sizeof(float)
+    int score_row_stride,            // fixed stride >= max_ctx / 4 (e.g. max_idx_blocks)
+    int idx_kv_type,
+    int B,                           // 1..8
+    int top_k_blocks,                // 512
+    qwen4_stream_t stream
+);
+
+// Single-sequence Paged QSA Sparse/Dense GQA Attention (F16 / Q8_0, prefill & verify M >= 1).
+int qwen4_qsa_sparse_attn_paged(
+    const float* q_rot,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* d_block_table,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int M,
+    int base_pos,
+    int top_k_blocks,
+    qwen4_stream_t stream
+);
+
+// Batched B=1..8 Paged QSA Sparse/Dense GQA Attention (F16 / Q8_0, also serves B=1 HIP Graph!).
+int qwen4_qsa_sparse_attn_batched(
+    const float* q_rot,              // [B, 24, 256]
+    const float* gate_opt,           // optional [B, 24, 256]
+    const void* k_cache,             // [num_pages * 64, 2, 256]
+    const void* v_cache,             // [num_pages * 64, 2, 256]
+    const int32_t* d_block_tables,   // [B, max_pages_per_seq]
+    int max_pages_per_seq,
+    const int32_t* d_pos,            // [B]
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    float* attn_out,                 // [B, 24, 256]
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int B,                           // 1..8
+    int top_k_blocks,                // 512
+    int use_sparse,                  // 0: dense causal, 1: sparse selected_blocks + tail
+    int fixed_n_splits,              // 1..QSA_MAX_SPLITS
+    qwen4_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif
