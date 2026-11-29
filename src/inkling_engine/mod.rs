@@ -46,8 +46,9 @@ use crate::sampler::{
     verify_speculative_tree_rejection_ext, ExtendedSamplingParams, PhiloxRng, SamplingParams,
 };
 use crate::scheduler::{
-    B1DecodeStepResult, B1SpecStepResult, BackendMetadata, BatchedDecodeItem,
-    BatchedDecodeStepResult, ContinuousBatchBackend,
+    B1DecodeStepResult, B1SpecStepResult, B2SpecItem, B2SpecStepResult, BackendMetadata,
+    BatchedDecodeItem, BatchedDecodeStepResult, ContinuousBatchBackend, PackedPrefillItem,
+    PrefillOutput,
 };
 use crate::server::{
     BenchRequestOptions, ServerEngine, ServerGenerationOutput, ServerStopReason,
@@ -1114,7 +1115,8 @@ impl InklingEngine {
         {
             let dw = InklingDraftWeights::load(dpath, &weights.spec)?;
             let steps = dw.spec.target_layers.clone();
-            let de = InklingDFlash2Executor::new(&weights, &dw, &stream)?;
+            let draft_slots = if cfg.paged_serve_mode { 2 } else { 1 };
+            let de = InklingDFlash2Executor::new_with_slots(&weights, &dw, draft_slots, &stream)?;
             (Some(dw), Some(de), steps)
         } else {
             (None, None, DEFAULT_INKLING_EXTRACT_LAYERS.to_vec())
@@ -2268,12 +2270,28 @@ impl ContinuousBatchBackend for InklingEngine {
         true
     }
 
+    fn max_prefill_chunk(&self) -> usize {
+        self.target_exec.max_paged_prefill_chunk()
+    }
+
+    fn drafter_num_slots(&self) -> usize {
+        if self.draft_weights.is_some() {
+            self.draft_exec
+                .as_ref()
+                .map(|d| d.num_slots())
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     fn reset_slot(&mut self, slot_id: usize) -> Result<(), String> {
         self.ensure_worker_device()?;
         self.target_exec.reset_slot(slot_id, &self.stream)
     }
 
-    fn snapshot_slot(&self, slot_id: usize, pos_tokens: usize) -> Result<Vec<u8>, String> {
+    fn snapshot_slot(&mut self, slot_id: usize, pos_tokens: usize) -> Result<Vec<u8>, String> {
+        self.ensure_worker_device()?;
         self.target_exec
             .snapshot_slot_compact(slot_id, pos_tokens, &self.stream)
     }
@@ -2288,10 +2306,25 @@ impl ContinuousBatchBackend for InklingEngine {
     fn invalidate_drafter(&mut self) {
         if self.ensure_worker_device().is_ok() {
             if let Some(ref mut de) = self.draft_exec {
-                let _ = de.reset(&self.stream);
+                for s in 0..de.num_slots() {
+                    let _ = de.reset_slot(s, &self.stream);
+                }
             }
         }
         self.draft_synced = false;
+    }
+
+    fn invalidate_drafter_slot(&mut self, draft_slot: usize) {
+        if self.ensure_worker_device().is_ok() {
+            if let Some(ref mut de) = self.draft_exec {
+                if draft_slot < de.num_slots() {
+                    let _ = de.reset_slot(draft_slot, &self.stream);
+                }
+            }
+        }
+        if draft_slot == 0 {
+            self.draft_synced = false;
+        }
     }
 
     fn prefill_chunk_paged(
@@ -2301,62 +2334,155 @@ impl ContinuousBatchBackend for InklingEngine {
         start_pos: usize,
         block_table: &[u32],
         want_logits: bool,
+        fast_gpu_greedy: bool,
         capture_draft_features: bool,
-    ) -> Result<Option<Vec<f32>>, String> {
+    ) -> Result<Option<PrefillOutput>, String> {
+        self.prefill_chunk_paged_with_draft_slot(
+            slot_id,
+            tokens,
+            start_pos,
+            block_table,
+            want_logits,
+            fast_gpu_greedy,
+            if capture_draft_features { Some(0) } else { None },
+        )
+    }
+
+    fn prefill_chunk_paged_with_draft_slot(
+        &mut self,
+        slot_id: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        want_logits: bool,
+        fast_gpu_greedy: bool,
+        draft_slot: Option<usize>,
+    ) -> Result<Option<PrefillOutput>, String> {
         self.ensure_worker_device()?;
         if tokens.is_empty() {
             return Ok(None);
         }
-        let use_draft =
-            capture_draft_features && self.draft_exec.is_some() && self.draft_weights.is_some();
+        let active_dslot = draft_slot.filter(|&ds| {
+            self.draft_weights.is_some()
+                && self
+                    .draft_exec
+                    .as_ref()
+                    .map(|de| ds < de.num_slots())
+                    .unwrap_or(false)
+        });
+        let use_draft = active_dslot.is_some();
         let max_sub = self.target_exec.max_paged_prefill_chunk();
         let mut off = 0usize;
-        let mut final_logits = None;
+        let mut final_out = None;
 
         while off < tokens.len() {
             let sub_len = (tokens.len() - off).min(max_sub);
             let is_last = off + sub_len == tokens.len();
             let sub_pos = start_pos + off;
-            let logits = self.target_exec.forward_prefill_chunk_paged(
+            let out = self.target_exec.forward_prefill_chunk_paged(
                 &self.weights,
                 slot_id,
                 &tokens[off..off + sub_len],
                 sub_pos,
                 block_table,
                 want_logits && is_last,
+                fast_gpu_greedy && is_last,
                 use_draft,
                 &self.stream,
             )?;
-            if use_draft {
+            if let Some(dslot) = active_dslot {
                 if let (Some(d_weights), Some(d_exec)) =
                     (self.draft_weights.as_ref(), self.draft_exec.as_mut())
                 {
-                    let cur_inj = d_exec.inject_pos.max(0) as usize;
+                    let cur_inj = d_exec.inject_pos_slot(dslot).max(0) as usize;
                     if cur_inj != sub_pos {
                         if sub_pos > cur_inj {
-                            d_exec.skip_evicted_prefix(sub_pos - cur_inj);
+                            d_exec.skip_evicted_prefix_slot(dslot, sub_pos - cur_inj);
                         } else {
-                            d_exec.reset(&self.stream)?;
+                            d_exec.reset_slot(dslot, &self.stream)?;
                             if sub_pos > 0 {
-                                d_exec.skip_evicted_prefix(sub_pos);
+                                d_exec.skip_evicted_prefix_slot(dslot, sub_pos);
                             }
                         }
                     }
-                    d_exec.inject_features_gpu(
+                    d_exec.inject_features_gpu_slot(
+                        dslot,
                         d_weights,
                         self.target_exec.captured_features_ptr(),
                         sub_len,
                         &self.stream,
                     )?;
-                    self.draft_synced = true;
+                    if dslot == 0 {
+                        self.draft_synced = true;
+                    }
                 }
             }
             if is_last {
-                final_logits = logits;
+                final_out = out;
             }
             off += sub_len;
         }
-        Ok(final_logits)
+        Ok(final_out)
+    }
+
+    fn prefill_packed_paged(
+        &mut self,
+        segments: &[PackedPrefillItem<'_>],
+    ) -> Result<Vec<Option<PrefillOutput>>, String> {
+        self.ensure_worker_device()?;
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
+        if segments.len() == 1 {
+            let seg = &segments[0];
+            return Ok(vec![self.prefill_chunk_paged_with_draft_slot(
+                seg.slot_id,
+                seg.tokens,
+                seg.start_pos,
+                seg.block_table,
+                seg.want_logits,
+                seg.fast_gpu_greedy,
+                seg.draft_slot,
+            )?]);
+        }
+        let outs = self
+            .target_exec
+            .forward_prefill_packed_paged(&self.weights, segments, &self.stream)?;
+        let mut tok_off = 0usize;
+        for seg in segments {
+            let seg_len = seg.tokens.len();
+            if let Some(dslot) = seg.draft_slot {
+                if let (Some(d_weights), Some(d_exec)) =
+                    (self.draft_weights.as_ref(), self.draft_exec.as_mut())
+                {
+                    if dslot < d_exec.num_slots() {
+                        let cur_inj = d_exec.inject_pos_slot(dslot).max(0) as usize;
+                        if cur_inj != seg.start_pos {
+                            if seg.start_pos > cur_inj {
+                                d_exec.skip_evicted_prefix_slot(dslot, seg.start_pos - cur_inj);
+                            } else {
+                                d_exec.reset_slot(dslot, &self.stream)?;
+                                if seg.start_pos > 0 {
+                                    d_exec.skip_evicted_prefix_slot(dslot, seg.start_pos);
+                                }
+                            }
+                        }
+                        d_exec.inject_features_gpu_slot(
+                            dslot,
+                            d_weights,
+                            self.target_exec.captured_features_offset_ptr(tok_off),
+                            seg_len,
+                            &self.stream,
+                        )?;
+                        if dslot == 0 {
+                            self.draft_synced = true;
+                        }
+                    }
+                }
+            }
+            tok_off += seg_len;
+        }
+        Ok(outs)
     }
 
     fn step_b1_speculative_paged(
@@ -2369,10 +2495,35 @@ impl ContinuousBatchBackend for InklingEngine {
         recent_tokens: &[u32],
         rng: &mut PhiloxRng,
     ) -> Result<B1SpecStepResult, String> {
+        self.step_b1_speculative_paged_slot(
+            slot_id,
+            0,
+            anchor_token,
+            anchor_pos,
+            block_table,
+            sampling,
+            recent_tokens,
+            rng,
+        )
+    }
+
+    fn step_b1_speculative_paged_slot(
+        &mut self,
+        slot_id: usize,
+        draft_slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        recent_tokens: &[u32],
+        rng: &mut PhiloxRng,
+    ) -> Result<B1SpecStepResult, String> {
         self.ensure_worker_device()?;
         let drafter_ready = match (&self.draft_weights, &self.draft_exec) {
             (Some(_), Some(de)) => {
-                de.inject_pos.max(0) as usize == anchor_pos && de.valid_len > 0
+                draft_slot < de.num_slots()
+                    && de.inject_pos_slot(draft_slot).max(0) as usize == anchor_pos
+                    && de.valid_len_slot(draft_slot) > 0
             }
             _ => false,
         };
@@ -2414,7 +2565,8 @@ impl ContinuousBatchBackend for InklingEngine {
         } else {
             let d_weights = self.draft_weights.as_ref().unwrap();
             let d_exec = self.draft_exec.as_mut().unwrap();
-            d_exec.draft_linear_chain(
+            d_exec.draft_linear_chain_slot(
+                draft_slot,
                 anchor_token,
                 &self.weights,
                 d_weights,
@@ -2494,7 +2646,8 @@ impl ContinuousBatchBackend for InklingEngine {
         {
             let d_weights = self.draft_weights.as_ref().unwrap();
             let d_exec = self.draft_exec.as_mut().unwrap();
-            d_exec.inject_features_gpu(
+            d_exec.inject_features_gpu_slot(
+                draft_slot,
                 d_weights,
                 self.target_exec.captured_features_ptr(),
                 committed_len,
@@ -2511,6 +2664,210 @@ impl ContinuousBatchBackend for InklingEngine {
             target_ms,
             finish_ms,
         })
+    }
+
+    fn step_b2_speculative_paged(
+        &mut self,
+        items: &[B2SpecItem<'_>; 2],
+        recent_tokens: [&[u32]; 2],
+        rngs: [&mut PhiloxRng; 2],
+    ) -> Result<B2SpecStepResult, String> {
+        self.ensure_worker_device()?;
+        let both_ready = match (&self.draft_weights, &self.draft_exec) {
+            (Some(_), Some(de)) => {
+                items[0].draft_slot != items[1].draft_slot
+                    && items.iter().all(|it| {
+                        it.draft_slot < de.num_slots()
+                            && de.inject_pos_slot(it.draft_slot).max(0) as usize == it.anchor_pos
+                            && de.valid_len_slot(it.draft_slot) > 0
+                    })
+            }
+            _ => false,
+        };
+        if !both_ready {
+            let dec_items = [
+                BatchedDecodeItem {
+                    slot_id: items[0].slot_id,
+                    token: items[0].anchor_token,
+                    pos: items[0].anchor_pos,
+                    block_table: items[0].block_table,
+                    sampling: items[0].sampling,
+                },
+                BatchedDecodeItem {
+                    slot_id: items[1].slot_id,
+                    token: items[1].anchor_token,
+                    pos: items[1].anchor_pos,
+                    block_table: items[1].block_table,
+                    sampling: items[1].sampling,
+                },
+            ];
+            let mut rng_refs = rngs;
+            let out = self.step_batched_decode_paged(&dec_items, &recent_tokens, &mut rng_refs)?;
+            return Ok(B2SpecStepResult {
+                seqs: [
+                    B1SpecStepResult {
+                        emitted_tokens: vec![out.tokens[0]],
+                        target_ms: out.target_ms,
+                        ..Default::default()
+                    },
+                    B1SpecStepResult {
+                        emitted_tokens: vec![out.tokens[1]],
+                        target_ms: out.target_ms,
+                        ..Default::default()
+                    },
+                ],
+            });
+        }
+
+        let t_draft = Instant::now();
+        let mut chains: [InklingDraftLinearChain; 2] = [
+            InklingDraftLinearChain::single_anchor(items[0].anchor_token),
+            InklingDraftLinearChain::single_anchor(items[1].anchor_token),
+        ];
+        for k in 0..2 {
+            let it = &items[k];
+            let max_by_bt = (it.block_table.len() * KV_PAGE_SIZE).saturating_sub(it.anchor_pos);
+            let max_by_ctx = self.target_exec.ctx_size.saturating_sub(it.anchor_pos);
+            let round_max = self
+                .cfg
+                .draft_len
+                .clamp(1, 4)
+                .min(it.max_draft_len.max(1))
+                .min(max_by_bt)
+                .min(max_by_ctx)
+                .max(1);
+            if round_max > 1 {
+                let d_weights = self.draft_weights.as_ref().unwrap();
+                let d_exec = self.draft_exec.as_mut().unwrap();
+                chains[k] = d_exec.draft_linear_chain_slot(
+                    it.draft_slot,
+                    it.anchor_token,
+                    &self.weights,
+                    d_weights,
+                    round_max,
+                    None,
+                    DEFAULT_ADAPTIVE_MIN_PROB,
+                    &self.stream,
+                )?;
+            }
+        }
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
+
+        let t_target = Instant::now();
+        let all_greedy = items[0].sampling.is_fast_gpu_greedy()
+            && items[1].sampling.is_fast_gpu_greedy();
+        let verify_out = self.target_exec.forward_verify_b2_paged(
+            &self.weights,
+            [items[0].slot_id, items[1].slot_id],
+            [&chains[0].tokens, &chains[1].tokens],
+            [items[0].anchor_pos, items[1].anchor_pos],
+            [items[0].block_table, items[1].block_table],
+            true,
+            all_greedy,
+            &self.stream,
+        )?;
+        let target_ms = t_target.elapsed().as_secs_f64() * 1000.0;
+
+        let t_fin = Instant::now();
+        let l0 = chains[0].len();
+        let l1 = chains[1].len();
+        let row_offsets = [0usize, l0];
+        let lens = [l0, l1];
+        let vocab = self.weights.spec.vocab_unpadded;
+        let [rng0, rng1] = rngs;
+        let rng_muts = [rng0, rng1];
+
+        let mut verified: [(Vec<u32>, u32); 2] = [(Vec::new(), 0), (Vec::new(), 0)];
+        match verify_out {
+            InklingVerifyOutput::GreedyIds(argmax_ids) => {
+                for k in 0..2 {
+                    let slice = &argmax_ids[row_offsets[k]..row_offsets[k] + lens[k]];
+                    let n_draft = chains[k].n_drafted();
+                    let mut accepted = Vec::with_capacity(n_draft);
+                    let mut bonus = slice[n_draft];
+                    for d in 0..n_draft {
+                        if slice[d] == chains[k].tokens[d + 1] {
+                            accepted.push(chains[k].tokens[d + 1]);
+                        } else {
+                            bonus = slice[d];
+                            break;
+                        }
+                    }
+                    verified[k] = (accepted, bonus);
+                }
+            }
+            InklingVerifyOutput::FullLogits { m: _, mut logits } => {
+                for k in 0..2 {
+                    let lo = row_offsets[k] * vocab;
+                    let hi = (row_offsets[k] + lens[k]) * vocab;
+                    let res = verify_speculative_tree_rejection_ext(
+                        &chains[k].nodes,
+                        &mut logits[lo..hi],
+                        vocab,
+                        &items[k].sampling,
+                        recent_tokens[k],
+                        rng_muts[k],
+                    );
+                    let accepted: Vec<u32> =
+                        res.accepted_drafts.iter().map(|&(tok, _)| tok).collect();
+                    verified[k] = (accepted, res.bonus_token);
+                }
+            }
+        }
+
+        let mut seq_results = [B1SpecStepResult::default(), B1SpecStepResult::default()];
+        for k in 0..2 {
+            let (ref accepted_drafts, bonus_token) = verified[k];
+            let mut emitted_tokens = Vec::with_capacity(accepted_drafts.len() + 1);
+            let mut hit_eog = false;
+            for &tok in accepted_drafts {
+                emitted_tokens.push(tok);
+                if self.tokenizer.is_eog(tok) {
+                    hit_eog = true;
+                    break;
+                }
+            }
+            if !hit_eog {
+                emitted_tokens.push(bonus_token);
+            }
+            let draft_n_accepted = if hit_eog {
+                emitted_tokens.len()
+            } else {
+                accepted_drafts.len()
+            };
+            let committed_len = emitted_tokens.len();
+
+            self.target_exec.commit_verify_linear_slot_at(
+                items[k].slot_id,
+                row_offsets[k],
+                committed_len,
+                &self.stream,
+            )?;
+            {
+                let d_weights = self.draft_weights.as_ref().unwrap();
+                let d_exec = self.draft_exec.as_mut().unwrap();
+                d_exec.inject_features_gpu_slot(
+                    items[k].draft_slot,
+                    d_weights,
+                    self.target_exec
+                        .captured_features_offset_ptr(row_offsets[k]),
+                    committed_len,
+                    &self.stream,
+                )?;
+            }
+            seq_results[k] = B1SpecStepResult {
+                emitted_tokens,
+                draft_n: chains[k].n_drafted(),
+                draft_n_accepted,
+                draft_ms,
+                target_ms,
+                finish_ms: 0.0,
+            };
+        }
+        let finish_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+        seq_results[0].finish_ms = finish_ms;
+        seq_results[1].finish_ms = finish_ms;
+        Ok(B2SpecStepResult { seqs: seq_results })
     }
 
     fn step_b1_decode_paged(

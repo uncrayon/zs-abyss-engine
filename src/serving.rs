@@ -411,7 +411,7 @@ fn dispatch_concurrent_http_request(
 
 fn format_metrics_json(m: &SchedulerMetricsSnapshot) -> String {
     format!(
-        r#"{{"running_seqs":{},"waiting_seqs":{},"max_running_seqs":{},"active_slots_used":{},"active_slots_total":{},"completed_requests_total":{},"cancelled_requests_total":{},"preemptions_total":{},"b1_fast_steps_total":{},"batched_decode_steps_total":{},"prefill_chunks_total":{},"kv_page_size":{},"kv_pages_used":{},"kv_pages_total":{},"kv_pages_free":{},"kv_pages_pinned":{},"kv_pages_cached_unpinned":{},"kv_pages_private":{},"kv_utilization":{:.6},"radix_nodes":{},"radix_leaves":{},"radix_prefix_hit_rate":{:.6},"prefix_tokens_matched_total":{},"prefix_tokens_requested_total":{},"evictions_total":{},"ttl_reaps_total":{},"session_purges_total":{},"ram_checkpoints_count":{},"ram_checkpoints_bytes":{},"ram_checkpoints_max_bytes":{},"ram_checkpoint_evictions_total":{}}}"#,
+        r#"{{"running_seqs":{},"waiting_seqs":{},"max_running_seqs":{},"active_slots_used":{},"active_slots_total":{},"completed_requests_total":{},"cancelled_requests_total":{},"preemptions_total":{},"b1_fast_steps_total":{},"b2_spec_steps_total":{},"batched_decode_steps_total":{},"prefill_chunks_total":{},"packed_prefill_batches_total":{},"kv_page_size":{},"kv_pages_used":{},"kv_pages_total":{},"kv_pages_free":{},"kv_pages_pinned":{},"kv_pages_cached_unpinned":{},"kv_pages_private":{},"kv_utilization":{:.6},"radix_nodes":{},"radix_leaves":{},"radix_prefix_hit_rate":{:.6},"prefix_tokens_matched_total":{},"prefix_tokens_requested_total":{},"evictions_total":{},"ttl_reaps_total":{},"session_purges_total":{},"ram_checkpoints_count":{},"ram_checkpoints_bytes":{},"ram_checkpoints_max_bytes":{},"ram_checkpoint_evictions_total":{}}}"#,
         m.running_seqs,
         m.waiting_seqs,
         m.max_running_seqs,
@@ -421,8 +421,10 @@ fn format_metrics_json(m: &SchedulerMetricsSnapshot) -> String {
         m.cancelled_requests_total,
         m.preemptions_total,
         m.b1_fast_steps_total,
+        m.b2_spec_steps_total,
         m.batched_decode_steps_total,
         m.prefill_chunks_total,
+        m.packed_prefill_batches_total,
         m.kv.page_size,
         m.kv.pages_used,
         m.kv.pages_total,
@@ -2398,7 +2400,7 @@ mod tests {
             Ok(())
         }
 
-        fn snapshot_slot(&self, slot_id: usize, _pos: usize) -> Result<Vec<u8>, String> {
+        fn snapshot_slot(&mut self, slot_id: usize, _pos: usize) -> Result<Vec<u8>, String> {
             Ok((self.slot_step[slot_id] as u64).to_le_bytes().to_vec())
         }
 
@@ -2416,15 +2418,20 @@ mod tests {
             start_pos: usize,
             block_table: &[u32],
             want_logits: bool,
+            fast_gpu_greedy: bool,
             _capture: bool,
-        ) -> Result<Option<Vec<f32>>, String> {
+        ) -> Result<Option<crate::scheduler::PrefillOutput>, String> {
             assert!(block_table.len() >= (start_pos + tokens.len()).div_ceil(KV_PAGE_SIZE));
             if want_logits {
                 self.slot_step[slot_id] = 0;
-                let mut logits = vec![-10.0f32; 260];
                 let tok = self.reply_bytes.first().copied().map(|b| b as u32).unwrap_or(259);
-                logits[tok as usize] = 10.0;
-                Ok(Some(logits))
+                if fast_gpu_greedy {
+                    Ok(Some(crate::scheduler::PrefillOutput::GreedyToken(tok)))
+                } else {
+                    let mut logits = vec![-10.0f32; 260];
+                    logits[tok as usize] = 10.0;
+                    Ok(Some(crate::scheduler::PrefillOutput::FullLogits(logits)))
+                }
             } else {
                 Ok(None)
             }

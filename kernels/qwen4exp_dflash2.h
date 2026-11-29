@@ -217,6 +217,55 @@ int qwen4_dflash_selector_transitions(
     qwen4_stream_t stream
 );
 
+// HIP-Graph-safe variants reading base_pos / swa_len / anchor_token from device pointers
+// so the entire 5-layer M=8 drafter + LM-head top-16 + selector transitions replays in 1 launch!
+int qwen4_dflash_qk_rope_and_cache_graph(
+    const float* q_in,
+    const float* k_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* k_out,
+    int kv_is_f16,
+    int n_tokens,
+    const int32_t* d_base_pos,
+    float rope_theta,
+    float eps,
+    qwen4_stream_t stream
+);
+
+int qwen4_dflash_swa_attn_graph(
+    const float* q_rot,
+    const void* k_ring,
+    const void* v_ring,
+    const float* k_noise,
+    const float* v_noise,
+    float* attn_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int kv_is_f16,
+    const int32_t* d_swa_len,
+    int M,
+    int fixed_n_splits,
+    qwen4_stream_t stream
+);
+
+int qwen4_dflash_selector_transitions_graph(
+    const float* gate,
+    const uint32_t* top16_ids,
+    const float* top16_vals,
+    const void* selector_pred,
+    int pred_type,
+    const void* selector_succ,
+    int succ_type,
+    const uint32_t* d_anchor_token,
+    float* transitions_out,
+    int n_draft,
+    int vocab_size,
+    int gate_has_row0,
+    qwen4_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

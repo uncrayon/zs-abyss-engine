@@ -15,10 +15,10 @@
 #![allow(dead_code)]
 
 use crate::flash_next_engine::ffi::{
-    DeviceBuf, HipStream, PinnedBuf, QWEN4_DFLASH_BLOCK_SIZE, QWEN4_DFLASH_CONV_GROUP,
-    QWEN4_DFLASH_CONV_KERNEL, QWEN4_DFLASH_HEAD_DIM, QWEN4_DFLASH_HIDDEN, QWEN4_DFLASH_INTER,
-    QWEN4_DFLASH_KV_HEADS, QWEN4_DFLASH_LAYERS, QWEN4_DFLASH_MASK_TOKEN_ID, QWEN4_DFLASH_Q_HEADS,
-    QWEN4_DFLASH_ROPE_THETA, QWEN4_DFLASH_SEL_RANK, QWEN4_DFLASH_SEL_TOPK,
+    DeviceBuf, HipGraphExec, HipStream, PinnedBuf, QWEN4_DFLASH_BLOCK_SIZE,
+    QWEN4_DFLASH_CONV_GROUP, QWEN4_DFLASH_CONV_KERNEL, QWEN4_DFLASH_HEAD_DIM, QWEN4_DFLASH_HIDDEN,
+    QWEN4_DFLASH_INTER, QWEN4_DFLASH_KV_HEADS, QWEN4_DFLASH_LAYERS, QWEN4_DFLASH_MASK_TOKEN_ID,
+    QWEN4_DFLASH_Q_HEADS, QWEN4_DFLASH_ROPE_THETA, QWEN4_DFLASH_SEL_RANK, QWEN4_DFLASH_SEL_TOPK,
     QWEN4_DFLASH_SWA_WINDOW,
 };
 use crate::flash_next_engine::residency::{FlashNextWeights, GpuResidentMultiGguf, GpuTensor};
@@ -26,13 +26,15 @@ use crate::flash_next_engine::FlashNextSpec;
 use crate::gguf::GgufFile;
 use crate::quant::GgmlType;
 use crate::sampler::DraftTreeNode;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[cfg(abyss_rocm)]
 use crate::flash_next_engine::ffi::{
     hip_check, qwen4_dflash_conv2, qwen4_dflash_lm_head_top16,
     qwen4_dflash_lm_head_top16_workspace_bytes, qwen4_dflash_qk_rope_and_cache,
-    qwen4_dflash_rmsnorm, qwen4_dflash_selector_transitions, qwen4_dflash_swa_attn,
+    qwen4_dflash_qk_rope_and_cache_graph, qwen4_dflash_rmsnorm, qwen4_dflash_selector_transitions,
+    qwen4_dflash_selector_transitions_graph, qwen4_dflash_swa_attn, qwen4_dflash_swa_attn_graph,
     qwen4_dflash_swa_workspace_bytes, qwen4_dflash_swiglu, qwen4_gemm_f32, qwen4_gemm_q8_1,
     qwen4_native_gemm_f32, qwen4_native_gemm_q8_1, qwen4_q8_1_row_bytes, qwen4_quantize_x_q8_1,
     Qwen4Stream,
@@ -787,6 +789,9 @@ pub fn build_greedy_linear_chain(
 
 /// GPU-resident executor for the 5-layer Flash-Next DFlash2 drafter.
 pub struct FlashNextDFlash2Executor {
+    /// Captured 5-layer noise-block + LM-head top-16 + selector HIP Graphs keyed by
+    /// `(draft_slot, fixed_n_splits)`. MUST be declared FIRST so graphs drop before `DeviceBuf`s!
+    draft_graphs: HashMap<(usize, i32), HipGraphExec>,
     pub inject_pos: i32,
     /// Contiguous ring-buffer write cursor (`0..`), decoupled from `inject_pos` so skipping an
     /// evicted/Radix-cached prefix writes densely starting at ring slot `0` with zero empty holes.
@@ -795,15 +800,20 @@ pub struct FlashNextDFlash2Executor {
     /// Reset to `0` by `skip_evicted_prefix`; a checkpoint SWA snapshot is only valid when
     /// `is_swa_complete()` holds (prevents zero-filled holes on 250K mid-prefill rollback!).
     pub valid_len: usize,
+    num_slots: usize,
+    slot_inject_pos: Vec<i32>,
+    slot_ring_write_pos: Vec<i32>,
+    slot_valid_len: Vec<usize>,
     pub kv_is_f16: i32,
     pub mask_token_id: u32,
     pub rope_theta: f32,
     pub vocab_size: usize,
     use_greedy_walk: bool,
+    use_hip_graph: bool,
 
-    // 5-layer 2048-slot SWA ring buffers (F16: 40 MiB total)
-    swa_k: Vec<DeviceBuf<u8>>,
-    swa_v: Vec<DeviceBuf<u8>>,
+    // Multi-slot 5-layer 2048-slot SWA ring buffers (`num_slots` x 5 layers; F16: 40 MiB/slot)
+    swa_k: Vec<Vec<DeviceBuf<u8>>>,
+    swa_v: Vec<Vec<DeviceBuf<u8>>>,
     swa_layer_bytes: usize,
 
     // Feature injection staging (chunk <= 256)
@@ -813,6 +823,8 @@ pub struct FlashNextDFlash2Executor {
 
     // Noise block forward buffers (M = 8)
     pinned_noise_embd: PinnedBuf<f32>,
+    pinned_draft_meta: PinnedBuf<u32>,
+    d_draft_meta: DeviceBuf<u32>,
     d_inp_l: DeviceBuf<f32>,
     d_x_norm: DeviceBuf<f32>,
     d_dyn: DeviceBuf<f32>,
@@ -845,22 +857,38 @@ impl FlashNextDFlash2Executor {
         draft_weights: &FlashNextDraftWeights,
         stream: &HipStream,
     ) -> Result<Self, String> {
+        Self::new_with_slots(target_weights, draft_weights, 1, stream)
+    }
+
+    pub fn new_with_slots(
+        target_weights: &FlashNextWeights,
+        draft_weights: &FlashNextDraftWeights,
+        num_slots: usize,
+        stream: &HipStream,
+    ) -> Result<Self, String> {
         #[cfg(not(abyss_rocm))]
         {
-            let _ = (target_weights, draft_weights, stream);
+            let _ = (target_weights, draft_weights, num_slots, stream);
             return Err("ROCm support not compiled in".to_string());
         }
 
         #[cfg(abyss_rocm)]
         {
+            let num_slots = num_slots.max(1);
             let kv_is_f16 = 1i32;
             let elem_bytes = 2usize; // F16
             let swa_layer_bytes = DRAFT_SWA_WINDOW * DRAFT_KV_DIM * elem_bytes;
-            let mut swa_k = Vec::with_capacity(DRAFT_N_LAYERS);
-            let mut swa_v = Vec::with_capacity(DRAFT_N_LAYERS);
-            for _ in 0..DRAFT_N_LAYERS {
-                swa_k.push(DeviceBuf::<u8>::alloc_zeroed(swa_layer_bytes, stream)?);
-                swa_v.push(DeviceBuf::<u8>::alloc_zeroed(swa_layer_bytes, stream)?);
+            let mut swa_k = Vec::with_capacity(num_slots);
+            let mut swa_v = Vec::with_capacity(num_slots);
+            for _ in 0..num_slots {
+                let mut sk = Vec::with_capacity(DRAFT_N_LAYERS);
+                let mut sv = Vec::with_capacity(DRAFT_N_LAYERS);
+                for _ in 0..DRAFT_N_LAYERS {
+                    sk.push(DeviceBuf::<u8>::alloc_zeroed(swa_layer_bytes, stream)?);
+                    sv.push(DeviceBuf::<u8>::alloc_zeroed(swa_layer_bytes, stream)?);
+                }
+                swa_k.push(sk);
+                swa_v.push(sv);
             }
 
             let swa_ws_bytes = unsafe {
@@ -891,15 +919,28 @@ impl FlashNextDFlash2Executor {
             let use_greedy_walk = std::env::var("ABYSS_DFLASH_WALK")
                 .map(|v| v.eq_ignore_ascii_case("greedy"))
                 .unwrap_or(false);
+            let global_graph_ok = std::env::var("ABYSS_HIP_GRAPH")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true);
+            let use_hip_graph = global_graph_ok
+                && std::env::var("ABYSS_DFLASH_HIP_GRAPH")
+                    .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                    .unwrap_or(true);
             let exec = Self {
+                draft_graphs: HashMap::new(),
                 inject_pos: 0,
                 ring_write_pos: 0,
                 valid_len: 0,
+                num_slots,
+                slot_inject_pos: vec![0i32; num_slots],
+                slot_ring_write_pos: vec![0i32; num_slots],
+                slot_valid_len: vec![0usize; num_slots],
                 kv_is_f16,
                 mask_token_id: mask_id,
                 rope_theta: draft_weights.spec.rope_theta,
                 vocab_size: vocab,
                 use_greedy_walk,
+                use_hip_graph,
                 swa_k,
                 swa_v,
                 swa_layer_bytes,
@@ -907,6 +948,8 @@ impl FlashNextDFlash2Executor {
                 d_inj_k: DeviceBuf::alloc(MAX_INJECT_CHUNK * DRAFT_KV_DIM)?,
                 d_inj_v: DeviceBuf::alloc(MAX_INJECT_CHUNK * DRAFT_KV_DIM)?,
                 pinned_noise_embd,
+                pinned_draft_meta: PinnedBuf::alloc(3)?,
+                d_draft_meta: DeviceBuf::alloc(3)?,
                 d_inp_l: DeviceBuf::alloc(DRAFT_BLOCK_SIZE * DRAFT_N_EMBD)?,
                 d_x_norm: DeviceBuf::alloc(DRAFT_BLOCK_SIZE * DRAFT_N_EMBD)?,
                 d_dyn: DeviceBuf::alloc(DRAFT_BLOCK_SIZE * DRAFT_CONV_PROJ_DIM)?,
@@ -933,8 +976,30 @@ impl FlashNextDFlash2Executor {
         }
     }
 
+    #[inline]
+    fn sync_slot0_fields(&mut self) {
+        self.inject_pos = self.slot_inject_pos[0];
+        self.ring_write_pos = self.slot_ring_write_pos[0];
+        self.valid_len = self.slot_valid_len[0];
+    }
+
+    #[inline]
+    pub fn num_slots(&self) -> usize {
+        self.num_slots
+    }
+
+    #[inline]
+    pub fn inject_pos_slot(&self, slot: usize) -> i32 {
+        self.slot_inject_pos[slot]
+    }
+
+    #[inline]
+    pub fn valid_len_slot(&self, slot: usize) -> usize {
+        self.slot_valid_len[slot]
+    }
+
     pub fn gpu_alloc_bytes(&self) -> usize {
-        self.swa_layer_bytes * DRAFT_N_LAYERS * 2
+        self.num_slots * self.swa_layer_bytes * DRAFT_N_LAYERS * 2
             + self.d_inj_inp.byte_len()
             + self.d_inj_k.byte_len()
             + self.d_inj_v.byte_len()
@@ -947,26 +1012,45 @@ impl FlashNextDFlash2Executor {
     }
 
     pub fn reset(&mut self, stream: &HipStream) -> Result<(), String> {
-        for il in 0..DRAFT_N_LAYERS {
-            self.swa_k[il].zero_async(stream)?;
-            self.swa_v[il].zero_async(stream)?;
+        self.reset_slot(0, stream)
+    }
+
+    pub fn reset_slot(&mut self, slot: usize, stream: &HipStream) -> Result<(), String> {
+        if slot >= self.num_slots {
+            return Err(format!(
+                "FlashNextDFlash2Executor::reset_slot invalid slot {} (max {})",
+                slot, self.num_slots
+            ));
         }
-        self.inject_pos = 0;
-        self.ring_write_pos = 0;
-        self.valid_len = 0;
+        for il in 0..DRAFT_N_LAYERS {
+            self.swa_k[slot][il].zero_async(stream)?;
+            self.swa_v[slot][il].zero_async(stream)?;
+        }
+        self.slot_inject_pos[slot] = 0;
+        self.slot_ring_write_pos[slot] = 0;
+        self.slot_valid_len[slot] = 0;
+        if slot == 0 {
+            self.sync_slot0_fields();
+        }
         Ok(())
     }
 
     /// Advances `inject_pos` for early prompt tokens that will be overwritten by the 2048-token
     /// SWA window anyway, keeping RoPE positions 100% aligned with `target_exec.n_past`.
-    /// Resets `ring_write_pos` and `valid_len` to `0` so subsequent injected features populate
-    /// ring slots `0..valid_len` contiguously without empty holes!
     #[inline]
     pub fn skip_evicted_prefix(&mut self, n_tokens: usize) {
-        if n_tokens > 0 {
-            self.inject_pos += n_tokens as i32;
-            self.ring_write_pos = 0;
-            self.valid_len = 0;
+        self.skip_evicted_prefix_slot(0, n_tokens);
+    }
+
+    #[inline]
+    pub fn skip_evicted_prefix_slot(&mut self, slot: usize, n_tokens: usize) {
+        if n_tokens > 0 && slot < self.num_slots {
+            self.slot_inject_pos[slot] += n_tokens as i32;
+            self.slot_ring_write_pos[slot] = 0;
+            self.slot_valid_len[slot] = 0;
+            if slot == 0 {
+                self.sync_slot0_fields();
+            }
         }
     }
 
@@ -974,25 +1058,46 @@ impl FlashNextDFlash2Executor {
     /// contiguous target features (zero gaps / zero uninitialized slots).
     #[inline]
     pub fn is_swa_complete(&self) -> bool {
-        self.valid_len == (self.inject_pos.max(0) as usize).min(DRAFT_SWA_WINDOW)
+        self.is_swa_complete_slot(0)
+    }
+
+    #[inline]
+    pub fn is_swa_complete_slot(&self, slot: usize) -> bool {
+        slot < self.num_slots
+            && self.slot_valid_len[slot]
+                == (self.slot_inject_pos[slot].max(0) as usize).min(DRAFT_SWA_WINDOW)
     }
 
     pub fn snapshot_swa(&self, stream: &HipStream) -> Result<DFlash2SwaSnapshot, String> {
+        self.snapshot_swa_slot(0, stream)
+    }
+
+    pub fn snapshot_swa_slot(
+        &self,
+        slot: usize,
+        stream: &HipStream,
+    ) -> Result<DFlash2SwaSnapshot, String> {
+        if slot >= self.num_slots {
+            return Err(format!(
+                "FlashNextDFlash2Executor::snapshot_swa_slot invalid slot {}",
+                slot
+            ));
+        }
         let mut swa_k = Vec::with_capacity(DRAFT_N_LAYERS);
         let mut swa_v = Vec::with_capacity(DRAFT_N_LAYERS);
         for il in 0..DRAFT_N_LAYERS {
             let mut kb = vec![0u8; self.swa_layer_bytes];
             let mut vb = vec![0u8; self.swa_layer_bytes];
-            self.swa_k[il].copy_to_host_async(&mut kb, stream)?;
-            self.swa_v[il].copy_to_host_async(&mut vb, stream)?;
+            self.swa_k[slot][il].copy_to_host_async(&mut kb, stream)?;
+            self.swa_v[slot][il].copy_to_host_async(&mut vb, stream)?;
             swa_k.push(kb);
             swa_v.push(vb);
         }
         stream.sync()?;
         Ok(DFlash2SwaSnapshot {
-            inject_pos: self.inject_pos,
-            ring_write_pos: self.ring_write_pos,
-            valid_len: self.valid_len,
+            inject_pos: self.slot_inject_pos[slot],
+            ring_write_pos: self.slot_ring_write_pos[slot],
+            valid_len: self.slot_valid_len[slot],
             swa_k,
             swa_v,
         })
@@ -1003,22 +1108,40 @@ impl FlashNextDFlash2Executor {
         snap: &DFlash2SwaSnapshot,
         stream: &HipStream,
     ) -> Result<(), String> {
+        self.restore_swa_slot(0, snap, stream)
+    }
+
+    pub fn restore_swa_slot(
+        &mut self,
+        slot: usize,
+        snap: &DFlash2SwaSnapshot,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if slot >= self.num_slots {
+            return Err(format!(
+                "FlashNextDFlash2Executor::restore_swa_slot invalid slot {}",
+                slot
+            ));
+        }
         if snap.swa_k.len() != DRAFT_N_LAYERS || snap.swa_v.len() != DRAFT_N_LAYERS {
             return Err("DFlash2 SWA snapshot layer count mismatch".to_string());
         }
         for il in 0..DRAFT_N_LAYERS {
-            self.swa_k[il].copy_from_host_async(&snap.swa_k[il], stream)?;
-            self.swa_v[il].copy_from_host_async(&snap.swa_v[il], stream)?;
+            self.swa_k[slot][il].copy_from_host_async(&snap.swa_k[il], stream)?;
+            self.swa_v[slot][il].copy_from_host_async(&snap.swa_v[il], stream)?;
         }
-        self.inject_pos = snap.inject_pos;
-        self.ring_write_pos = snap.ring_write_pos;
-        self.valid_len = snap.valid_len;
+        self.slot_inject_pos[slot] = snap.inject_pos;
+        self.slot_ring_write_pos[slot] = snap.ring_write_pos;
+        self.slot_valid_len[slot] = snap.valid_len;
+        if slot == 0 {
+            self.sync_slot0_fields();
+        }
         stream.sync()?;
         Ok(())
     }
 
     /// Injects `n_tokens` contiguous target HC-mean features (`[n_tokens, 12800]` FP32 on GPU)
-    /// into all 5 DFlash2 SWA ring buffers (0 D2H transfers!).
+    /// into all 5 DFlash2 SWA ring buffers of slot `0` (0 D2H transfers!).
     pub fn inject_features_gpu(
         &mut self,
         draft_weights: &FlashNextDraftWeights,
@@ -1026,8 +1149,26 @@ impl FlashNextDFlash2Executor {
         n_tokens: usize,
         stream: &HipStream,
     ) -> Result<(), String> {
+        self.inject_features_gpu_slot(0, draft_weights, d_features, n_tokens, stream)
+    }
+
+    /// Injects `n_tokens` contiguous target HC-mean features into drafter SWA slot `slot`.
+    pub fn inject_features_gpu_slot(
+        &mut self,
+        slot: usize,
+        draft_weights: &FlashNextDraftWeights,
+        d_features: *const f32,
+        n_tokens: usize,
+        stream: &HipStream,
+    ) -> Result<(), String> {
         if n_tokens == 0 {
             return Ok(());
+        }
+        if slot >= self.num_slots {
+            return Err(format!(
+                "FlashNextDFlash2Executor::inject_features_gpu_slot invalid slot {} (max {})",
+                slot, self.num_slots
+            ));
         }
         #[cfg(not(abyss_rocm))]
         {
@@ -1043,12 +1184,14 @@ impl FlashNextDFlash2Executor {
             while offset < n_tokens {
                 let chunk = (n_tokens - offset).min(MAX_INJECT_CHUNK);
                 let c_i32 = chunk as i32;
-                let base_pos = self.inject_pos;
-                let ring_pos = self.ring_write_pos;
+                let base_pos = self.slot_inject_pos[slot];
+                let ring_pos = self.slot_ring_write_pos[slot];
                 let feat_chunk_ptr = unsafe { d_features.add(offset * DRAFT_FC_IN_DIM) };
 
                 // 1. fc projection: [c, 12800] -> [c, 2560]
-                if chunk <= DRAFT_BLOCK_SIZE && draft_dtype_supports_q8_1(draft_weights.fc_weight.dtype) {
+                if chunk <= DRAFT_BLOCK_SIZE
+                    && draft_dtype_supports_q8_1(draft_weights.fc_weight.dtype)
+                {
                     hip_check(
                         unsafe {
                             qwen4_quantize_x_q8_1(
@@ -1182,8 +1325,8 @@ impl FlashNextDFlash2Executor {
                                 std::ptr::null(),
                                 std::ptr::null_mut(),
                                 std::ptr::null_mut(),
-                                self.swa_k[il].as_mut_void_ptr(),
-                                self.swa_v[il].as_mut_void_ptr(),
+                                self.swa_k[slot][il].as_mut_void_ptr(),
+                                self.swa_v[slot][il].as_mut_void_ptr(),
                                 self.kv_is_f16,
                                 c_i32,
                                 base_pos,
@@ -1198,158 +1341,178 @@ impl FlashNextDFlash2Executor {
                     )?;
                 }
 
-                self.inject_pos += c_i32;
-                self.ring_write_pos += c_i32;
-                self.valid_len = (self.valid_len + chunk).min(DRAFT_SWA_WINDOW);
+                self.slot_inject_pos[slot] += c_i32;
+                self.slot_ring_write_pos[slot] += c_i32;
+                self.slot_valid_len[slot] =
+                    (self.slot_valid_len[slot] + chunk).min(DRAFT_SWA_WINDOW);
                 offset += chunk;
+            }
+            if slot == 0 {
+                self.sync_slot0_fields();
             }
             Ok(())
         }
     }
 
-    /// Runs the 5-layer GPU-resident DFlash2 noise block (`M = 8`), borrowed target LM-head
-    /// exact top-16 on rows `1..7`, rank-256 selector transitions, a SINGLE ~7.6 KiB D2H copy,
-    /// and Bellman-optimal linear-chain extraction (`1 <= len <= draft_len`).
-    pub fn draft_linear_chain(
+    #[cfg(abyss_rocm)]
+    #[allow(clippy::too_many_arguments)]
+    fn record_draft_noise_block(
         &mut self,
+        slot: usize,
+        use_graph: bool,
+        fixed_n_splits: i32,
+        base_pos: i32,
+        swa_len: i32,
         anchor_token: u32,
         target_weights: &FlashNextWeights,
         draft_weights: &FlashNextDraftWeights,
-        max_chain_len: usize,
-        adaptive_min_len: Option<usize>,
-        adaptive_min_prob: f32,
         stream: &HipStream,
-    ) -> Result<DraftLinearChain, String> {
-        let max_len = max_chain_len.clamp(1, DRAFT_BLOCK_SIZE);
-        if max_len == 1 {
-            return Ok(DraftLinearChain::single_anchor(anchor_token));
-        }
+    ) -> Result<(), String> {
+        let st = stream.raw();
+        let eps = draft_weights.spec.rms_eps;
+        let m8 = DRAFT_BLOCK_SIZE as i32;
+        let d_base_pos = self.d_draft_meta.as_ptr() as *const i32;
+        let d_swa_len = unsafe { (self.d_draft_meta.as_ptr() as *const i32).add(1) };
+        let d_anchor_token = unsafe { self.d_draft_meta.as_ptr().add(2) };
 
-        #[cfg(not(abyss_rocm))]
-        {
-            let _ = (
-                target_weights,
-                draft_weights,
-                adaptive_min_len,
-                adaptive_min_prob,
-                stream,
-            );
-            return Err("ROCm support not compiled in".to_string());
-        }
+        for il in 0..DRAFT_N_LAYERS {
+            let layer = &draft_weights.layers[il];
 
-        #[cfg(abyss_rocm)]
-        {
-            // Embed ONLY row 0 (anchor_token); rows 1..7 hold pre-embedded mask_token_id (248077).
-            target_weights.token_embd.embed_tokens_into(
-                &[anchor_token],
-                &mut self.pinned_noise_embd.as_mut_slice()[..DRAFT_N_EMBD],
-            );
-            self.d_inp_l
-                .copy_from_host_async(self.pinned_noise_embd.as_slice(), stream)?;
+            // ---- Attention block ----
+            hip_check(
+                unsafe {
+                    qwen4_dflash_rmsnorm(
+                        self.d_inp_l.as_ptr(),
+                        layer.attn_norm.as_f32_ptr(),
+                        self.d_x_norm.as_mut_ptr(),
+                        m8,
+                        DRAFT_N_EMBD as i32,
+                        eps,
+                        st,
+                    )
+                },
+                "dflash attn rmsnorm",
+            )?;
+            dispatch_draft_gemm_f32(
+                &layer.attn_conv_proj,
+                self.d_x_norm.as_ptr(),
+                self.d_dyn.as_mut_ptr(),
+                m8,
+                DRAFT_CONV_PROJ_DIM as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash attn_conv_proj",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_dflash_conv2(
+                        self.d_x_norm.as_ptr(),
+                        self.d_dyn.as_ptr(),
+                        layer.attn_conv_base.as_f32_ptr(),
+                        std::ptr::null(),
+                        self.d_x_conv.as_mut_ptr(),
+                        DRAFT_N_EMBD as i32,
+                        DRAFT_CONV_GROUP as i32,
+                        m8,
+                        m8,
+                        0,
+                        st,
+                    )
+                },
+                "dflash attn_conv2 side0",
+            )?;
 
-            let st = stream.raw();
-            let eps = draft_weights.spec.rms_eps;
-            let base_pos = self.inject_pos;
-            let swa_len = self.valid_len.min(DRAFT_SWA_WINDOW) as i32;
-            let m8 = DRAFT_BLOCK_SIZE as i32;
+            hip_check(
+                unsafe {
+                    qwen4_quantize_x_q8_1(
+                        self.d_x_conv.as_ptr(),
+                        self.d_x_q8_1.as_mut_void_ptr(),
+                        m8,
+                        DRAFT_N_EMBD as i32,
+                        st,
+                    )
+                },
+                "dflash attn qkv quantize_q8_1",
+            )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.attn_q,
+                self.d_x_conv.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_q.as_mut_ptr(),
+                m8,
+                DRAFT_Q_DIM as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash attn_q",
+            )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.attn_k,
+                self.d_x_conv.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_k.as_mut_ptr(),
+                m8,
+                DRAFT_KV_DIM as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash attn_k",
+            )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.attn_v,
+                self.d_x_conv.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_v.as_mut_ptr(),
+                m8,
+                DRAFT_KV_DIM as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash attn_v",
+            )?;
 
-            for il in 0..DRAFT_N_LAYERS {
-                let layer = &draft_weights.layers[il];
-
-                // ---- Attention block ----
+            if use_graph {
                 hip_check(
                     unsafe {
-                        qwen4_dflash_rmsnorm(
-                            self.d_inp_l.as_ptr(),
-                            layer.attn_norm.as_f32_ptr(),
-                            self.d_x_norm.as_mut_ptr(),
+                        qwen4_dflash_qk_rope_and_cache_graph(
+                            self.d_q.as_ptr(),
+                            self.d_k.as_ptr(),
+                            layer.attn_q_norm.as_f32_ptr(),
+                            layer.attn_k_norm.as_f32_ptr(),
+                            self.d_q.as_mut_ptr(),
+                            self.d_k.as_mut_ptr(),
+                            self.kv_is_f16,
                             m8,
-                            DRAFT_N_EMBD as i32,
+                            d_base_pos,
+                            self.rope_theta,
                             eps,
                             st,
                         )
                     },
-                    "dflash attn rmsnorm",
-                )?;
-                dispatch_draft_gemm_f32(
-                    &layer.attn_conv_proj,
-                    self.d_x_norm.as_ptr(),
-                    self.d_dyn.as_mut_ptr(),
-                    m8,
-                    DRAFT_CONV_PROJ_DIM as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash attn_conv_proj",
+                    "dflash noise qk_rope_graph",
                 )?;
                 hip_check(
                     unsafe {
-                        qwen4_dflash_conv2(
-                            self.d_x_norm.as_ptr(),
-                            self.d_dyn.as_ptr(),
-                            layer.attn_conv_base.as_f32_ptr(),
-                            std::ptr::null(),
-                            self.d_x_conv.as_mut_ptr(),
-                            DRAFT_N_EMBD as i32,
-                            DRAFT_CONV_GROUP as i32,
+                        qwen4_dflash_swa_attn_graph(
+                            self.d_q.as_ptr(),
+                            self.swa_k[slot][il].as_void_ptr(),
+                            self.swa_v[slot][il].as_void_ptr(),
+                            self.d_k.as_ptr(),
+                            self.d_v.as_ptr(),
+                            self.d_attn_out.as_mut_ptr(),
+                            self.d_swa_ws.as_mut_void_ptr(),
+                            self.d_swa_ws.byte_len(),
+                            self.kv_is_f16,
+                            d_swa_len,
                             m8,
-                            m8,
-                            0,
+                            fixed_n_splits,
                             st,
                         )
                     },
-                    "dflash attn_conv2 side0",
+                    "dflash swa_attn_graph",
                 )?;
-
-                hip_check(
-                    unsafe {
-                        qwen4_quantize_x_q8_1(
-                            self.d_x_conv.as_ptr(),
-                            self.d_x_q8_1.as_mut_void_ptr(),
-                            m8,
-                            DRAFT_N_EMBD as i32,
-                            st,
-                        )
-                    },
-                    "dflash attn qkv quantize_q8_1",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.attn_q,
-                    self.d_x_conv.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_q.as_mut_ptr(),
-                    m8,
-                    DRAFT_Q_DIM as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash attn_q",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.attn_k,
-                    self.d_x_conv.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_k.as_mut_ptr(),
-                    m8,
-                    DRAFT_KV_DIM as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash attn_k",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.attn_v,
-                    self.d_x_conv.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_v.as_mut_ptr(),
-                    m8,
-                    DRAFT_KV_DIM as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash attn_v",
-                )?;
-
+            } else {
                 hip_check(
                     unsafe {
                         qwen4_dflash_qk_rope_and_cache(
@@ -1379,12 +1542,12 @@ impl FlashNextDFlash2Executor {
                 let k_ring_ptr = if swa_len == 0 {
                     std::ptr::null()
                 } else {
-                    self.swa_k[il].as_void_ptr()
+                    self.swa_k[slot][il].as_void_ptr()
                 };
                 let v_ring_ptr = if swa_len == 0 {
                     std::ptr::null()
                 } else {
-                    self.swa_v[il].as_void_ptr()
+                    self.swa_v[slot][il].as_void_ptr()
                 };
                 hip_check(
                     unsafe {
@@ -1405,235 +1568,257 @@ impl FlashNextDFlash2Executor {
                     },
                     "dflash swa_attn",
                 )?;
-
-                hip_check(
-                    unsafe {
-                        qwen4_quantize_x_q8_1(
-                            self.d_attn_out.as_ptr(),
-                            self.d_x_q8_1.as_mut_void_ptr(),
-                            m8,
-                            DRAFT_Q_DIM as i32,
-                            st,
-                        )
-                    },
-                    "dflash attn_out quantize_q8_1",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.attn_output,
-                    self.d_attn_out.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_proj_out.as_mut_ptr(),
-                    m8,
-                    DRAFT_N_EMBD as i32,
-                    DRAFT_Q_DIM as i32,
-                    0,
-                    st,
-                    "dflash attn_output",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_dflash_conv2(
-                            self.d_proj_out.as_ptr(),
-                            self.d_dyn.as_ptr(),
-                            layer.attn_conv_base.as_f32_ptr(),
-                            self.d_inp_l.as_ptr(),
-                            self.d_inp_l.as_mut_ptr(),
-                            DRAFT_N_EMBD as i32,
-                            DRAFT_CONV_GROUP as i32,
-                            m8,
-                            m8,
-                            1,
-                            st,
-                        )
-                    },
-                    "dflash attn_conv2 side1+res",
-                )?;
-
-                // ---- FFN block ----
-                hip_check(
-                    unsafe {
-                        qwen4_dflash_rmsnorm(
-                            self.d_inp_l.as_ptr(),
-                            layer.ffn_norm.as_f32_ptr(),
-                            self.d_x_norm.as_mut_ptr(),
-                            m8,
-                            DRAFT_N_EMBD as i32,
-                            eps,
-                            st,
-                        )
-                    },
-                    "dflash ffn rmsnorm",
-                )?;
-                dispatch_draft_gemm_f32(
-                    &layer.ffn_conv_proj,
-                    self.d_x_norm.as_ptr(),
-                    self.d_dyn.as_mut_ptr(),
-                    m8,
-                    DRAFT_CONV_PROJ_DIM as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash ffn_conv_proj",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_dflash_conv2(
-                            self.d_x_norm.as_ptr(),
-                            self.d_dyn.as_ptr(),
-                            layer.ffn_conv_base.as_f32_ptr(),
-                            std::ptr::null(),
-                            self.d_x_conv.as_mut_ptr(),
-                            DRAFT_N_EMBD as i32,
-                            DRAFT_CONV_GROUP as i32,
-                            m8,
-                            m8,
-                            0,
-                            st,
-                        )
-                    },
-                    "dflash ffn_conv2 side0",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_quantize_x_q8_1(
-                            self.d_x_conv.as_ptr(),
-                            self.d_x_q8_1.as_mut_void_ptr(),
-                            m8,
-                            DRAFT_N_EMBD as i32,
-                            st,
-                        )
-                    },
-                    "dflash ffn gate_up quantize_q8_1",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.ffn_gate,
-                    self.d_x_conv.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_ffn_gate.as_mut_ptr(),
-                    m8,
-                    DRAFT_N_FF as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash ffn_gate",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.ffn_up,
-                    self.d_x_conv.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_ffn_up.as_mut_ptr(),
-                    m8,
-                    DRAFT_N_FF as i32,
-                    DRAFT_N_EMBD as i32,
-                    0,
-                    st,
-                    "dflash ffn_up",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_dflash_swiglu(
-                            self.d_ffn_gate.as_ptr(),
-                            self.d_ffn_up.as_ptr(),
-                            self.d_ffn_gate.as_mut_ptr(),
-                            (DRAFT_BLOCK_SIZE * DRAFT_N_FF) as i32,
-                            st,
-                        )
-                    },
-                    "dflash ffn swiglu",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_quantize_x_q8_1(
-                            self.d_ffn_gate.as_ptr(),
-                            self.d_x_q8_1.as_mut_void_ptr(),
-                            m8,
-                            DRAFT_N_FF as i32,
-                            st,
-                        )
-                    },
-                    "dflash ffn_down quantize_q8_1",
-                )?;
-                dispatch_draft_gemm_q8_1(
-                    &layer.ffn_down,
-                    self.d_ffn_gate.as_ptr(),
-                    self.d_x_q8_1.as_void_ptr(),
-                    self.d_proj_out.as_mut_ptr(),
-                    m8,
-                    DRAFT_N_EMBD as i32,
-                    DRAFT_N_FF as i32,
-                    0,
-                    st,
-                    "dflash ffn_down",
-                )?;
-                hip_check(
-                    unsafe {
-                        qwen4_dflash_conv2(
-                            self.d_proj_out.as_ptr(),
-                            self.d_dyn.as_ptr(),
-                            layer.ffn_conv_base.as_f32_ptr(),
-                            self.d_inp_l.as_ptr(),
-                            self.d_inp_l.as_mut_ptr(),
-                            DRAFT_N_EMBD as i32,
-                            DRAFT_CONV_GROUP as i32,
-                            m8,
-                            m8,
-                            1,
-                            st,
-                        )
-                    },
-                    "dflash ffn_conv2 side1+res",
-                )?;
             }
 
-            // ---- Final head + Rank-256 selector on rows 1..7 ONLY (skipping anchor row 0!) ----
-            let m7 = DRAFT_N_POS as i32;
-            let inp_rows_1_to_7 = unsafe { self.d_inp_l.as_ptr().add(DRAFT_N_EMBD) };
+            hip_check(
+                unsafe {
+                    qwen4_quantize_x_q8_1(
+                        self.d_attn_out.as_ptr(),
+                        self.d_x_q8_1.as_mut_void_ptr(),
+                        m8,
+                        DRAFT_Q_DIM as i32,
+                        st,
+                    )
+                },
+                "dflash attn_out quantize_q8_1",
+            )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.attn_output,
+                self.d_attn_out.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_proj_out.as_mut_ptr(),
+                m8,
+                DRAFT_N_EMBD as i32,
+                DRAFT_Q_DIM as i32,
+                0,
+                st,
+                "dflash attn_output",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_dflash_conv2(
+                        self.d_proj_out.as_ptr(),
+                        self.d_dyn.as_ptr(),
+                        layer.attn_conv_base.as_f32_ptr(),
+                        self.d_inp_l.as_ptr(),
+                        self.d_inp_l.as_mut_ptr(),
+                        DRAFT_N_EMBD as i32,
+                        DRAFT_CONV_GROUP as i32,
+                        m8,
+                        m8,
+                        1,
+                        st,
+                    )
+                },
+                "dflash attn_conv2 side1+res",
+            )?;
+
+            // ---- FFN block ----
             hip_check(
                 unsafe {
                     qwen4_dflash_rmsnorm(
-                        inp_rows_1_to_7,
-                        draft_weights.output_norm.as_f32_ptr(),
+                        self.d_inp_l.as_ptr(),
+                        layer.ffn_norm.as_f32_ptr(),
                         self.d_x_norm.as_mut_ptr(),
-                        m7,
+                        m8,
                         DRAFT_N_EMBD as i32,
                         eps,
                         st,
                     )
                 },
-                "dflash output_norm rows 1..7",
+                "dflash ffn rmsnorm",
             )?;
-
-            // Native zero-DRAM-write top-16 LM head (supports ALL standard GGUF + Abyss-Native 102..105!)
+            dispatch_draft_gemm_f32(
+                &layer.ffn_conv_proj,
+                self.d_x_norm.as_ptr(),
+                self.d_dyn.as_mut_ptr(),
+                m8,
+                DRAFT_CONV_PROJ_DIM as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash ffn_conv_proj",
+            )?;
             hip_check(
                 unsafe {
-                    qwen4_dflash_lm_head_top16(
-                        target_weights.output_weight.dev_ptr,
-                        target_weights.output_weight.dtype_id(),
+                    qwen4_dflash_conv2(
                         self.d_x_norm.as_ptr(),
-                        self.d_top16_ids.as_mut_ptr(),
-                        self.d_top16_vals.as_mut_ptr(),
-                        self.d_top16_ws.as_mut_void_ptr(),
-                        m7,
-                        self.vocab_size as i32,
+                        self.d_dyn.as_ptr(),
+                        layer.ffn_conv_base.as_f32_ptr(),
+                        std::ptr::null(),
+                        self.d_x_conv.as_mut_ptr(),
+                        DRAFT_N_EMBD as i32,
+                        DRAFT_CONV_GROUP as i32,
+                        m8,
+                        m8,
+                        0,
+                        st,
+                    )
+                },
+                "dflash ffn_conv2 side0",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_quantize_x_q8_1(
+                        self.d_x_conv.as_ptr(),
+                        self.d_x_q8_1.as_mut_void_ptr(),
+                        m8,
                         DRAFT_N_EMBD as i32,
                         st,
                     )
                 },
-                "dflash lm_head_top16",
+                "dflash ffn gate_up quantize_q8_1",
             )?;
-
-            dispatch_draft_gemm_f32(
-                &draft_weights.selector_hidden,
-                self.d_x_norm.as_ptr(),
-                self.d_gate.as_mut_ptr(),
-                m7,
-                DRAFT_SEL_RANK as i32,
+            dispatch_draft_gemm_q8_1(
+                &layer.ffn_gate,
+                self.d_x_conv.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_ffn_gate.as_mut_ptr(),
+                m8,
+                DRAFT_N_FF as i32,
                 DRAFT_N_EMBD as i32,
                 0,
                 st,
-                "dflash selector_hidden",
+                "dflash ffn_gate",
             )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.ffn_up,
+                self.d_x_conv.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_ffn_up.as_mut_ptr(),
+                m8,
+                DRAFT_N_FF as i32,
+                DRAFT_N_EMBD as i32,
+                0,
+                st,
+                "dflash ffn_up",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_dflash_swiglu(
+                        self.d_ffn_gate.as_ptr(),
+                        self.d_ffn_up.as_ptr(),
+                        self.d_ffn_gate.as_mut_ptr(),
+                        (DRAFT_BLOCK_SIZE * DRAFT_N_FF) as i32,
+                        st,
+                    )
+                },
+                "dflash ffn swiglu",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_quantize_x_q8_1(
+                        self.d_ffn_gate.as_ptr(),
+                        self.d_x_q8_1.as_mut_void_ptr(),
+                        m8,
+                        DRAFT_N_FF as i32,
+                        st,
+                    )
+                },
+                "dflash ffn_down quantize_q8_1",
+            )?;
+            dispatch_draft_gemm_q8_1(
+                &layer.ffn_down,
+                self.d_ffn_gate.as_ptr(),
+                self.d_x_q8_1.as_void_ptr(),
+                self.d_proj_out.as_mut_ptr(),
+                m8,
+                DRAFT_N_EMBD as i32,
+                DRAFT_N_FF as i32,
+                0,
+                st,
+                "dflash ffn_down",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4_dflash_conv2(
+                        self.d_proj_out.as_ptr(),
+                        self.d_dyn.as_ptr(),
+                        layer.ffn_conv_base.as_f32_ptr(),
+                        self.d_inp_l.as_ptr(),
+                        self.d_inp_l.as_mut_ptr(),
+                        DRAFT_N_EMBD as i32,
+                        DRAFT_CONV_GROUP as i32,
+                        m8,
+                        m8,
+                        1,
+                        st,
+                    )
+                },
+                "dflash ffn_conv2 side1+res",
+            )?;
+        }
 
+        // ---- Final head + Rank-256 selector on rows 1..7 ONLY (skipping anchor row 0!) ----
+        let m7 = DRAFT_N_POS as i32;
+        let inp_rows_1_to_7 = unsafe { self.d_inp_l.as_ptr().add(DRAFT_N_EMBD) };
+        hip_check(
+            unsafe {
+                qwen4_dflash_rmsnorm(
+                    inp_rows_1_to_7,
+                    draft_weights.output_norm.as_f32_ptr(),
+                    self.d_x_norm.as_mut_ptr(),
+                    m7,
+                    DRAFT_N_EMBD as i32,
+                    eps,
+                    st,
+                )
+            },
+            "dflash output_norm rows 1..7",
+        )?;
+
+        hip_check(
+            unsafe {
+                qwen4_dflash_lm_head_top16(
+                    target_weights.output_weight.dev_ptr,
+                    target_weights.output_weight.dtype_id(),
+                    self.d_x_norm.as_ptr(),
+                    self.d_top16_ids.as_mut_ptr(),
+                    self.d_top16_vals.as_mut_ptr(),
+                    self.d_top16_ws.as_mut_void_ptr(),
+                    m7,
+                    self.vocab_size as i32,
+                    DRAFT_N_EMBD as i32,
+                    st,
+                )
+            },
+            "dflash lm_head_top16",
+        )?;
+
+        dispatch_draft_gemm_f32(
+            &draft_weights.selector_hidden,
+            self.d_x_norm.as_ptr(),
+            self.d_gate.as_mut_ptr(),
+            m7,
+            DRAFT_SEL_RANK as i32,
+            DRAFT_N_EMBD as i32,
+            0,
+            st,
+            "dflash selector_hidden",
+        )?;
+
+        if use_graph {
+            hip_check(
+                unsafe {
+                    qwen4_dflash_selector_transitions_graph(
+                        self.d_gate.as_ptr(),
+                        self.d_top16_ids.as_ptr(),
+                        self.d_top16_vals.as_ptr(),
+                        draft_weights.selector_predecessor.dev_ptr,
+                        draft_weights.selector_predecessor.dtype_id(),
+                        draft_weights.selector_successor.dev_ptr,
+                        draft_weights.selector_successor.dtype_id(),
+                        d_anchor_token,
+                        self.d_transitions.as_mut_ptr(),
+                        m7,
+                        self.vocab_size as i32,
+                        0,
+                        st,
+                    )
+                },
+                "dflash selector_transitions_graph",
+            )
+        } else {
             hip_check(
                 unsafe {
                     qwen4_dflash_selector_transitions(
@@ -1648,12 +1833,129 @@ impl FlashNextDFlash2Executor {
                         self.d_transitions.as_mut_ptr(),
                         m7,
                         self.vocab_size as i32,
-                        0, // gate_has_row0 = 0 (rows 1..7 directly)
+                        0,
                         st,
                     )
                 },
                 "dflash selector_transitions",
-            )?;
+            )
+        }
+    }
+
+    /// Runs the 5-layer GPU-resident DFlash2 noise block (`M = 8`) on slot `0`.
+    pub fn draft_linear_chain(
+        &mut self,
+        anchor_token: u32,
+        target_weights: &FlashNextWeights,
+        draft_weights: &FlashNextDraftWeights,
+        max_chain_len: usize,
+        adaptive_min_len: Option<usize>,
+        adaptive_min_prob: f32,
+        stream: &HipStream,
+    ) -> Result<DraftLinearChain, String> {
+        self.draft_linear_chain_slot(
+            0,
+            anchor_token,
+            target_weights,
+            draft_weights,
+            max_chain_len,
+            adaptive_min_len,
+            adaptive_min_prob,
+            stream,
+        )
+    }
+
+    /// Runs the 5-layer GPU-resident DFlash2 noise block (`M = 8`) on `slot` using a single
+    /// replayable HIP Graph launch (when enabled) + ~7.6 KiB D2H copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_linear_chain_slot(
+        &mut self,
+        slot: usize,
+        anchor_token: u32,
+        target_weights: &FlashNextWeights,
+        draft_weights: &FlashNextDraftWeights,
+        max_chain_len: usize,
+        adaptive_min_len: Option<usize>,
+        adaptive_min_prob: f32,
+        stream: &HipStream,
+    ) -> Result<DraftLinearChain, String> {
+        let max_len = max_chain_len.clamp(1, DRAFT_BLOCK_SIZE);
+        if max_len == 1 {
+            return Ok(DraftLinearChain::single_anchor(anchor_token));
+        }
+        if slot >= self.num_slots {
+            return Err(format!(
+                "FlashNextDFlash2Executor::draft_linear_chain_slot invalid slot {} (max {})",
+                slot, self.num_slots
+            ));
+        }
+
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (
+                target_weights,
+                draft_weights,
+                adaptive_min_len,
+                adaptive_min_prob,
+                stream,
+            );
+            return Err("ROCm support not compiled in".to_string());
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            // Embed ONLY row 0 (anchor_token); rows 1..7 hold pre-embedded mask_token_id (248077).
+            target_weights.token_embd.embed_tokens_into(
+                &[anchor_token],
+                &mut self.pinned_noise_embd.as_mut_slice()[..DRAFT_N_EMBD],
+            );
+            self.d_inp_l
+                .copy_from_host_async(self.pinned_noise_embd.as_slice(), stream)?;
+
+            let base_pos = self.slot_inject_pos[slot];
+            let swa_len = self.slot_valid_len[slot].min(DRAFT_SWA_WINDOW) as i32;
+
+            if self.use_hip_graph {
+                let meta = self.pinned_draft_meta.as_mut_slice();
+                meta[0] = base_pos as u32;
+                meta[1] = swa_len as u32;
+                meta[2] = anchor_token;
+                self.d_draft_meta
+                    .copy_from_host_async(self.pinned_draft_meta.as_slice(), stream)?;
+
+                let fixed_n_splits = if swa_len <= 128 { 1i32 } else { 8i32 };
+                let key = (slot, fixed_n_splits);
+                if !self.draft_graphs.contains_key(&key) {
+                    stream.sync()?;
+                    let captured = HipGraphExec::capture(stream, || {
+                        self.record_draft_noise_block(
+                            slot,
+                            true,
+                            fixed_n_splits,
+                            base_pos,
+                            swa_len,
+                            anchor_token,
+                            target_weights,
+                            draft_weights,
+                            stream,
+                        )
+                    })?;
+                    self.draft_graphs.insert(key, captured);
+                }
+                self.draft_graphs.get(&key).unwrap().launch(stream)?;
+            } else {
+                self.record_draft_noise_block(
+                    slot,
+                    false,
+                    1,
+                    base_pos,
+                    swa_len,
+                    anchor_token,
+                    target_weights,
+                    draft_weights,
+                    stream,
+                )?;
+            }
 
             // Single tiny ~7.6 KiB D2H transfer + sync!
             self.d_top16_ids

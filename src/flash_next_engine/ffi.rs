@@ -885,6 +885,53 @@ extern "C" {
         stream: Qwen4Stream,
     ) -> i32;
 
+    pub fn qwen4_dflash_qk_rope_and_cache_graph(
+        q_in: *const f32,
+        k_in: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        kv_is_f16: i32,
+        n_tokens: i32,
+        d_base_pos: *const i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: Qwen4Stream,
+    ) -> i32;
+
+    pub fn qwen4_dflash_swa_attn_graph(
+        q_rot: *const f32,
+        k_ring: *const c_void,
+        v_ring: *const c_void,
+        k_noise: *const f32,
+        v_noise: *const f32,
+        attn_out: *mut f32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        kv_is_f16: i32,
+        d_swa_len: *const i32,
+        m: i32,
+        fixed_n_splits: i32,
+        stream: Qwen4Stream,
+    ) -> i32;
+
+    pub fn qwen4_dflash_selector_transitions_graph(
+        gate: *const f32,
+        top16_ids: *const u32,
+        top16_vals: *const f32,
+        selector_pred: *const c_void,
+        pred_type: i32,
+        selector_succ: *const c_void,
+        succ_type: i32,
+        d_anchor_token: *const u32,
+        transitions_out: *mut f32,
+        n_draft: i32,
+        vocab_size: i32,
+        gate_has_row0: i32,
+        stream: Qwen4Stream,
+    ) -> i32;
+
     // ---- kernels/qwen4exp_turbo4.h ----
     pub fn qwen4_turbo4_kv_slot_bytes() -> usize;
     pub fn qwen4_turbo4_attn_workspace_bytes(max_m: i32) -> usize;
@@ -1259,6 +1306,17 @@ extern "C" {
         n_ff: i32,
         n_experts: i32,
         top_k: i32,
+        stream: Qwen4Stream,
+    ) -> i32;
+
+    pub fn qwen4_logits_sample_top256_batched(
+        d_logits: *const f32,
+        d_sample_params: *const f32,
+        d_part_max: *mut f32,
+        d_part_argmax: *mut u32,
+        d_out_packed: *mut u32,
+        b: i32,
+        v: i32,
         stream: Qwen4Stream,
     ) -> i32;
 }

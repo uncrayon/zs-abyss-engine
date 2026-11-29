@@ -19,7 +19,10 @@ use crate::flash_next_engine::residency::FlashNextWeights;
 use crate::paged_kv::KV_PAGE_SIZE;
 use crate::quant::KvCacheType;
 use crate::sampler::{ExtendedSamplingParams, PhiloxRng};
-use crate::scheduler::BatchedDecodeItem;
+#[cfg(abyss_rocm)]
+use crate::sampler::{GPU_TOP256_ROW_WORDS, GPU_TOP256_SPLITS};
+use crate::scheduler::{BatchedDecodeItem, PackedPrefillItem, PrefillOutput};
+use std::collections::HashMap;
 
 #[cfg(abyss_rocm)]
 use crate::flash_next_engine::ffi::{
@@ -29,24 +32,24 @@ use crate::flash_next_engine::ffi::{
     qwen4_deltanet_state_commit_batched, qwen4_dflash_capture_hc_mean, qwen4_gemm_f32,
     qwen4_gemm_q8_1, qwen4_hc_combine, qwen4_hc_init_from_embd, qwen4_hc_mix_q8_1,
     qwen4_hc_mix_workspace_bytes, qwen4_lm_head_logits, qwen4_lm_head_workspace_bytes,
-    qwen4_moe_down_accum, qwen4_moe_down_accum_q8_1, qwen4_moe_down_workspace_bytes,
-    qwen4_moe_gate_up_swiglu, qwen4_moe_gate_up_swiglu_to_q8_1, qwen4_moe_h_q8_1_bytes,
-    qwen4_moe_router_topk, qwen4_moe_router_workspace_bytes, qwen4_native_gemm_f32,
-    qwen4_native_gemm_q8_1, qwen4_native_lm_head_logits, qwen4_native_lm_head_workspace_bytes,
-    qwen4_native_moe_down_accum, qwen4_native_moe_down_accum_q8_1,
-    qwen4_native_moe_down_workspace_bytes, qwen4_native_moe_gate_up_swiglu,
-    qwen4_native_moe_gate_up_swiglu_q8_1, qwen4_native_moe_gate_up_swiglu_to_q8_1,
-    qwen4_native_moe_h_q8_1_bytes, qwen4_native_shexp_gate_up_swiglu_q8_1, qwen4_output_hc_mix,
-    qwen4_ple_conv_commit, qwen4_ple_forward, qwen4_ple_forward_batched, qwen4_ple_workspace_bytes,
-    qwen4_q8_1_row_bytes, qwen4_qsa_attn_workspace_bytes, qwen4_qsa_idx_block_bytes,
-    qwen4_qsa_idx_tail_commit, qwen4_qsa_indexer_topk, qwen4_qsa_indexer_topk_batched,
-    qwen4_qsa_indexer_topk_graph, qwen4_qsa_indexer_topk_paged, qwen4_qsa_indexer_workspace_bytes,
-    qwen4_qsa_kv_slot_bytes, qwen4_qsa_prep_and_store, qwen4_qsa_prep_and_store_batched,
-    qwen4_qsa_prep_and_store_graph, qwen4_qsa_prep_and_store_paged,
-    qwen4_qsa_prep_and_store_turbo4, qwen4_qsa_prep_and_store_turbo4_batched,
-    qwen4_qsa_prep_and_store_turbo4_graph, qwen4_qsa_prep_and_store_turbo4_paged,
-    qwen4_qsa_sparse_attn, qwen4_qsa_sparse_attn_batched, qwen4_qsa_sparse_attn_graph,
-    qwen4_qsa_sparse_attn_paged, qwen4_qsa_sparse_attn_turbo4,
+    qwen4_logits_sample_top256_batched, qwen4_moe_down_accum, qwen4_moe_down_accum_q8_1,
+    qwen4_moe_down_workspace_bytes, qwen4_moe_gate_up_swiglu, qwen4_moe_gate_up_swiglu_to_q8_1,
+    qwen4_moe_h_q8_1_bytes, qwen4_moe_router_topk, qwen4_moe_router_workspace_bytes,
+    qwen4_native_gemm_f32, qwen4_native_gemm_q8_1, qwen4_native_lm_head_logits,
+    qwen4_native_lm_head_workspace_bytes, qwen4_native_moe_down_accum,
+    qwen4_native_moe_down_accum_q8_1, qwen4_native_moe_down_workspace_bytes,
+    qwen4_native_moe_gate_up_swiglu, qwen4_native_moe_gate_up_swiglu_q8_1,
+    qwen4_native_moe_gate_up_swiglu_to_q8_1, qwen4_native_moe_h_q8_1_bytes,
+    qwen4_native_shexp_gate_up_swiglu_q8_1, qwen4_output_hc_mix, qwen4_ple_conv_commit,
+    qwen4_ple_forward, qwen4_ple_forward_batched, qwen4_ple_workspace_bytes, qwen4_q8_1_row_bytes,
+    qwen4_qsa_attn_workspace_bytes, qwen4_qsa_idx_block_bytes, qwen4_qsa_idx_tail_commit,
+    qwen4_qsa_indexer_topk, qwen4_qsa_indexer_topk_batched, qwen4_qsa_indexer_topk_graph,
+    qwen4_qsa_indexer_topk_paged, qwen4_qsa_indexer_workspace_bytes, qwen4_qsa_kv_slot_bytes,
+    qwen4_qsa_prep_and_store, qwen4_qsa_prep_and_store_batched, qwen4_qsa_prep_and_store_graph,
+    qwen4_qsa_prep_and_store_paged, qwen4_qsa_prep_and_store_turbo4,
+    qwen4_qsa_prep_and_store_turbo4_batched, qwen4_qsa_prep_and_store_turbo4_graph,
+    qwen4_qsa_prep_and_store_turbo4_paged, qwen4_qsa_sparse_attn, qwen4_qsa_sparse_attn_batched,
+    qwen4_qsa_sparse_attn_graph, qwen4_qsa_sparse_attn_paged, qwen4_qsa_sparse_attn_turbo4,
     qwen4_qsa_sparse_attn_turbo4_batched, qwen4_qsa_sparse_attn_turbo4_graph,
     qwen4_qsa_sparse_attn_turbo4_paged, qwen4_quantize_x_q8_1, qwen4_turbo4_attn_workspace_bytes,
     qwen4_turbo4_kv_slot_bytes, Qwen4Stream, QWEN4_DN_STATE_F16, QWEN4_DN_STATE_F32,
@@ -57,7 +60,9 @@ use crate::flash_next_engine::residency::{FlashNextAttnKind, GpuTensor};
 #[cfg(abyss_rocm)]
 use crate::quant::GgmlType;
 #[cfg(abyss_rocm)]
-use crate::sampler::{sample_token_from_logits, TopPDistribution};
+use crate::sampler::{
+    gpu_top256_row_params, sample_from_gpu_top256_row, sample_token_from_logits, TopPDistribution,
+};
 #[cfg(abyss_rocm)]
 use std::ffi::c_void;
 use std::time::Instant;
@@ -826,6 +831,27 @@ struct DecodeGraphKey {
     capture_features: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlashBatchedGraphKey {
+    batch_size: usize,
+    use_sparse: bool,
+    fixed_n_splits: i32,
+    greedy: bool,
+    capture_features: bool,
+}
+
+const MAX_CACHED_BATCHED_GRAPHS: usize = 24;
+
+#[cfg(abyss_rocm)]
+#[derive(Clone, Copy)]
+struct FlashPackedSegment {
+    slot_id: usize,
+    offset: usize,
+    len: usize,
+    base_pos: usize,
+    bt_row: usize,
+}
+
 #[cfg(abyss_rocm)]
 #[derive(Clone, Copy)]
 enum FlashNextDispatchMode {
@@ -842,14 +868,18 @@ enum FlashNextDispatchMode {
         fixed_n_splits: i32,
         is_graph: bool,
     },
+    PackedPaged {
+        segments: *const FlashPackedSegment,
+        n_segments: usize,
+    },
 }
 
 pub struct FlashNextTargetExecutor {
     // Drop order is load-bearing: destroy captured HIP Graph execs BEFORE freeing any DeviceBuf!
     graph_l0: Option<(bool, HipGraphExec)>,
     graph_rest: Option<(DecodeGraphKey, HipGraphExec)>,
-    batched_b1_graph_l0: Option<(bool, HipGraphExec)>,
-    batched_b1_graph_rest: Option<(DecodeGraphKey, HipGraphExec)>,
+    batched_graphs_l0: HashMap<(usize, bool), HipGraphExec>,
+    batched_graphs_rest: HashMap<FlashBatchedGraphKey, HipGraphExec>,
 
     pub ctx_size: usize,
     pub max_kv_slots: usize,
@@ -936,7 +966,16 @@ pub struct FlashNextTargetExecutor {
     d_batch_pos: DeviceBuf<i32>,
     d_batch_slot_ids: DeviceBuf<i32>,
     d_batch_block_tables: DeviceBuf<i32>,
-    b1_bt_shadow: Vec<u32>,
+    batch_bt_shadow: Vec<Vec<u32>>,
+    // HIP-Graph-safe GPU Top-256 sampler buffers (B = 1..8)
+    pinned_sample_params: PinnedBuf<f32>,
+    pinned_sample_out: PinnedBuf<u32>,
+    d_sample_params: DeviceBuf<f32>,
+    d_sample_part_max: DeviceBuf<f32>,
+    d_sample_part_argmax: DeviceBuf<u32>,
+    d_sample_out: DeviceBuf<u32>,
+    // Pre-allocated pinned DMA buffer for compact slot checkpoints (0-sized in CLI mode)
+    pinned_ckpt_buf: PinnedBuf<u8>,
 
     // Rollback-safe verify staging buffers (for M = 1..=8 linear-chain commit)
     dn_qkv_verify: DeviceBuf<f32>,
@@ -1380,12 +1419,21 @@ impl FlashNextTargetExecutor {
                 0
             };
             let meta_len = if is_paged_pool { MAX_VERIFY_M } else { 0 };
+            let pinned_ckpt_bytes = if is_paged_pool {
+                dn_state_slot_stride_bytes
+                    + (dn_conv_slot_stride_floats
+                        + ple_conv_slot_stride_floats
+                        + qsa_idx_tail_slot_stride_floats)
+                        * 4
+            } else {
+                0
+            };
 
             let exec = Self {
                 graph_l0: None,
                 graph_rest: None,
-                batched_b1_graph_l0: None,
-                batched_b1_graph_rest: None,
+                batched_graphs_l0: HashMap::new(),
+                batched_graphs_rest: HashMap::new(),
                 ctx_size,
                 max_kv_slots,
                 max_idx_blocks,
@@ -1462,7 +1510,23 @@ impl FlashNextTargetExecutor {
                 d_batch_pos: DeviceBuf::alloc_zeroed(meta_len, stream)?,
                 d_batch_slot_ids: DeviceBuf::alloc_zeroed(meta_len, stream)?,
                 d_batch_block_tables: DeviceBuf::alloc_zeroed(bt_total, stream)?,
-                b1_bt_shadow: Vec::new(),
+                batch_bt_shadow: (0..MAX_VERIFY_M).map(|_| Vec::new()).collect(),
+                pinned_sample_params: PinnedBuf::alloc(MAX_VERIFY_M * 2)?,
+                pinned_sample_out: PinnedBuf::alloc(MAX_VERIFY_M * GPU_TOP256_ROW_WORDS)?,
+                d_sample_params: DeviceBuf::alloc_zeroed(MAX_VERIFY_M * 2, stream)?,
+                d_sample_part_max: DeviceBuf::alloc_zeroed(
+                    MAX_VERIFY_M * GPU_TOP256_SPLITS,
+                    stream,
+                )?,
+                d_sample_part_argmax: DeviceBuf::alloc_zeroed(
+                    MAX_VERIFY_M * GPU_TOP256_SPLITS,
+                    stream,
+                )?,
+                d_sample_out: DeviceBuf::alloc_zeroed(
+                    MAX_VERIFY_M * GPU_TOP256_ROW_WORDS,
+                    stream,
+                )?,
+                pinned_ckpt_buf: PinnedBuf::alloc(pinned_ckpt_bytes)?,
                 dn_qkv_verify: DeviceBuf::alloc(n_dn_layers * MAX_VERIFY_M * dn_conv_dim)?,
                 dn_conv_out_verify: DeviceBuf::alloc(n_dn_layers * MAX_VERIFY_M * dn_conv_dim)?,
                 dn_alpha_verify: DeviceBuf::alloc(n_dn_layers * MAX_VERIFY_M * dn_v_heads)?,
@@ -1575,12 +1639,12 @@ impl FlashNextTargetExecutor {
             + self.d_logits.byte_len()
     }
 
-    /// Destroys any captured `M = 1` HIP Graph executables (e.g. before KV reallocation or reset).
+    /// Destroys any captured HIP Graph executables (e.g. before KV reallocation or reset).
     pub fn invalidate_decode_graphs(&mut self) {
         self.graph_l0 = None;
         self.graph_rest = None;
-        self.batched_b1_graph_l0 = None;
-        self.batched_b1_graph_rest = None;
+        self.batched_graphs_l0.clear();
+        self.batched_graphs_rest.clear();
     }
 
     /// OOM-safe KV cache type switch: frees old KV buffers BEFORE allocating new ones.
@@ -1658,7 +1722,9 @@ impl FlashNextTargetExecutor {
         for v in &mut self.ple_prev_tokens_pool {
             v.clear();
         }
-        self.b1_bt_shadow.clear();
+        for row in &mut self.batch_bt_shadow {
+            row.clear();
+        }
         self.n_past = 0;
         Ok(())
     }
@@ -1706,10 +1772,10 @@ impl FlashNextTargetExecutor {
     }
 
     /// Serializes a single active slot's recurrent state (`36L DeltaNet S + conv + Layer-1 PLE +
-    /// 12L QSA tail + PLE prev tokens`, ~58.6 MiB w/ FP16 S, ~112.6 MiB w/ FP32 S) into a compact
-    /// `Vec<u8>` for the shared `RecurrentCheckpointStore`!
+    /// 12L QSA tail + PLE prev tokens`, ~58.6 MiB w/ FP16 S, ~112.6 MiB w/ FP32 S) via pre-allocated
+    /// `pinned_ckpt_buf` DMA for zero bounce-buffer stalls!
     pub fn snapshot_slot_compact(
-        &self,
+        &mut self,
         slot_id: usize,
         pos_tokens: usize,
         stream: &HipStream,
@@ -1720,74 +1786,67 @@ impl FlashNextTargetExecutor {
                 slot_id, self.max_slots
             ));
         }
-        let ple_prev = &self.ple_prev_tokens_pool[slot_id];
+        let ple_prev_len = self.ple_prev_tokens_pool[slot_id].len();
         let dn_bytes = self.dn_state_slot_stride_bytes;
         let dn_conv_n = self.dn_conv_slot_stride_floats;
         let ple_conv_n = self.ple_conv_slot_stride_floats;
         let idx_tail_n = self.qsa_idx_tail_slot_stride_floats;
-
-        let total_bytes = 24
-            + ple_prev.len() * 4
-            + dn_bytes
-            + (dn_conv_n + ple_conv_n + idx_tail_n) * 4;
-        let mut out = vec![0u8; total_bytes];
-        out[0..8].copy_from_slice(FLASH_NEXT_SLOT_CKPT_MAGIC);
-        out[8..16].copy_from_slice(&(pos_tokens as u64).to_le_bytes());
-        out[16..20].copy_from_slice(&(if self.dn_state_is_f16 { 1u32 } else { 0u32 }).to_le_bytes());
-        out[20..24].copy_from_slice(&(ple_prev.len() as u32).to_le_bytes());
-
-        let mut cursor = 24usize;
-        for &tok in ple_prev {
-            out[cursor..cursor + 4].copy_from_slice(&tok.to_le_bytes());
-            cursor += 4;
-        }
-
-        // Copy DeltaNet S-states directly into output Vec (avoids 54-108 MiB extra memcpy!).
-        let dn_off = cursor;
-        cursor += dn_bytes;
-        let mut dn_conv = vec![0.0f32; dn_conv_n];
-        let mut ple_conv = vec![0.0f32; ple_conv_n];
-        let mut idx_tail = vec![0.0f32; idx_tail_n];
-
-        self.dn_states.copy_to_host_async_at(
-            slot_id * dn_bytes,
-            &mut out[dn_off..dn_off + dn_bytes],
-            stream,
-        )?;
-        self.dn_conv_hist
-            .copy_to_host_async_at(slot_id * dn_conv_n, &mut dn_conv, stream)?;
-        self.ple_conv_hist
-            .copy_to_host_async_at(slot_id * ple_conv_n, &mut ple_conv, stream)?;
-        self.qsa_idx_tail
-            .copy_to_host_async_at(slot_id * idx_tail_n, &mut idx_tail, stream)?;
-        stream.sync()?;
-
         let dn_conv_bytes = dn_conv_n * 4;
         let ple_conv_bytes = ple_conv_n * 4;
         let idx_tail_bytes = idx_tail_n * 4;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                dn_conv.as_ptr() as *const u8,
-                out.as_mut_ptr().add(cursor),
-                dn_conv_bytes,
-            );
-            cursor += dn_conv_bytes;
-            std::ptr::copy_nonoverlapping(
-                ple_conv.as_ptr() as *const u8,
-                out.as_mut_ptr().add(cursor),
-                ple_conv_bytes,
-            );
-            cursor += ple_conv_bytes;
-            std::ptr::copy_nonoverlapping(
-                idx_tail.as_ptr() as *const u8,
-                out.as_mut_ptr().add(cursor),
-                idx_tail_bytes,
-            );
+        let payload_bytes = dn_bytes + dn_conv_bytes + ple_conv_bytes + idx_tail_bytes;
+
+        let total_bytes = 24 + ple_prev_len * 4 + payload_bytes;
+        let mut out = Vec::<u8>::with_capacity(total_bytes);
+        out.extend_from_slice(FLASH_NEXT_SLOT_CKPT_MAGIC);
+        out.extend_from_slice(&(pos_tokens as u64).to_le_bytes());
+        out.extend_from_slice(&(if self.dn_state_is_f16 { 1u32 } else { 0u32 }).to_le_bytes());
+        out.extend_from_slice(&(ple_prev_len as u32).to_le_bytes());
+        for &tok in &self.ple_prev_tokens_pool[slot_id] {
+            out.extend_from_slice(&tok.to_le_bytes());
         }
-        Ok(out)
+
+        #[cfg(abyss_rocm)]
+        {
+            if self.pinned_ckpt_buf.as_slice().len() < payload_bytes {
+                self.pinned_ckpt_buf = PinnedBuf::alloc(payload_bytes)?;
+            }
+            let pinned_all = &mut self.pinned_ckpt_buf.as_mut_slice()[..payload_bytes];
+            let (dn_buf, rest) = pinned_all.split_at_mut(dn_bytes);
+            let (dn_conv_b, rest) = rest.split_at_mut(dn_conv_bytes);
+            let (ple_conv_b, idx_tail_b) = rest.split_at_mut(ple_conv_bytes);
+            let dn_conv = unsafe {
+                std::slice::from_raw_parts_mut(dn_conv_b.as_mut_ptr() as *mut f32, dn_conv_n)
+            };
+            let ple_conv = unsafe {
+                std::slice::from_raw_parts_mut(ple_conv_b.as_mut_ptr() as *mut f32, ple_conv_n)
+            };
+            let idx_tail = unsafe {
+                std::slice::from_raw_parts_mut(idx_tail_b.as_mut_ptr() as *mut f32, idx_tail_n)
+            };
+
+            self.dn_states
+                .copy_to_host_async_at(slot_id * dn_bytes, dn_buf, stream)?;
+            self.dn_conv_hist
+                .copy_to_host_async_at(slot_id * dn_conv_n, dn_conv, stream)?;
+            self.ple_conv_hist
+                .copy_to_host_async_at(slot_id * ple_conv_n, ple_conv, stream)?;
+            self.qsa_idx_tail
+                .copy_to_host_async_at(slot_id * idx_tail_n, idx_tail, stream)?;
+            stream.sync()?;
+
+            out.extend_from_slice(&self.pinned_ckpt_buf.as_slice()[..payload_bytes]);
+            Ok(out)
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+            out.resize(total_bytes, 0);
+            Ok(out)
+        }
     }
 
-    /// Restores a compact slot recurrent checkpoint created by `snapshot_slot_compact`.
+    /// Restores a compact slot recurrent checkpoint created by `snapshot_slot_compact` via pinned DMA.
     pub fn restore_slot_compact(
         &mut self,
         slot_id: usize,
@@ -1813,7 +1872,11 @@ impl FlashNextTargetExecutor {
         let dn_conv_n = self.dn_conv_slot_stride_floats;
         let ple_conv_n = self.ple_conv_slot_stride_floats;
         let idx_tail_n = self.qsa_idx_tail_slot_stride_floats;
-        let expected = 24 + ple_prev_len * 4 + dn_bytes + (dn_conv_n + ple_conv_n + idx_tail_n) * 4;
+        let dn_conv_bytes = dn_conv_n * 4;
+        let ple_conv_bytes = ple_conv_n * 4;
+        let idx_tail_bytes = idx_tail_n * 4;
+        let payload_bytes = dn_bytes + dn_conv_bytes + ple_conv_bytes + idx_tail_bytes;
+        let expected = 24 + ple_prev_len * 4 + payload_bytes;
         if data.len() != expected {
             return Err(format!(
                 "FlashNext restore_slot_compact: size mismatch (got {}, expected {})",
@@ -1830,42 +1893,44 @@ impl FlashNextTargetExecutor {
             ));
             cursor += 4;
         }
-        let dn_slice = &data[cursor..cursor + dn_bytes];
-        cursor += dn_bytes;
 
-        let mut dn_conv = vec![0.0f32; dn_conv_n];
-        let mut ple_conv = vec![0.0f32; ple_conv_n];
-        let mut idx_tail = vec![0.0f32; idx_tail_n];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr().add(cursor),
-                dn_conv.as_mut_ptr() as *mut u8,
-                dn_conv_n * 4,
-            );
-            cursor += dn_conv_n * 4;
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr().add(cursor),
-                ple_conv.as_mut_ptr() as *mut u8,
-                ple_conv_n * 4,
-            );
-            cursor += ple_conv_n * 4;
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr().add(cursor),
-                idx_tail.as_mut_ptr() as *mut u8,
-                idx_tail_n * 4,
-            );
+        #[cfg(abyss_rocm)]
+        {
+            if self.pinned_ckpt_buf.as_slice().len() < payload_bytes {
+                self.pinned_ckpt_buf = PinnedBuf::alloc(payload_bytes)?;
+            }
+            self.pinned_ckpt_buf.as_mut_slice()[..payload_bytes]
+                .copy_from_slice(&data[cursor..cursor + payload_bytes]);
+            let pinned_all = &self.pinned_ckpt_buf.as_slice()[..payload_bytes];
+            let (dn_slice, rest) = pinned_all.split_at(dn_bytes);
+            let (dn_conv_b, rest) = rest.split_at(dn_conv_bytes);
+            let (ple_conv_b, idx_tail_b) = rest.split_at(ple_conv_bytes);
+            let dn_conv = unsafe {
+                std::slice::from_raw_parts(dn_conv_b.as_ptr() as *const f32, dn_conv_n)
+            };
+            let ple_conv = unsafe {
+                std::slice::from_raw_parts(ple_conv_b.as_ptr() as *const f32, ple_conv_n)
+            };
+            let idx_tail = unsafe {
+                std::slice::from_raw_parts(idx_tail_b.as_ptr() as *const f32, idx_tail_n)
+            };
+
+            self.dn_states
+                .copy_from_host_async_at(slot_id * dn_bytes, dn_slice, stream)?;
+            self.dn_conv_hist
+                .copy_from_host_async_at(slot_id * dn_conv_n, dn_conv, stream)?;
+            self.ple_conv_hist
+                .copy_from_host_async_at(slot_id * ple_conv_n, ple_conv, stream)?;
+            self.qsa_idx_tail
+                .copy_from_host_async_at(slot_id * idx_tail_n, idx_tail, stream)?;
+            self.ple_prev_tokens_pool[slot_id] = ple_prev;
+            stream.sync()?;
         }
-
-        self.dn_states
-            .copy_from_host_async_at(slot_id * dn_bytes, dn_slice, stream)?;
-        self.dn_conv_hist
-            .copy_from_host_async_at(slot_id * dn_conv_n, &dn_conv, stream)?;
-        self.ple_conv_hist
-            .copy_from_host_async_at(slot_id * ple_conv_n, &ple_conv, stream)?;
-        self.qsa_idx_tail
-            .copy_from_host_async_at(slot_id * idx_tail_n, &idx_tail, stream)?;
-        self.ple_prev_tokens_pool[slot_id] = ple_prev;
-        stream.sync()?;
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = stream;
+            self.ple_prev_tokens_pool[slot_id] = ple_prev;
+        }
         Ok(pos_tokens)
     }
 
@@ -1960,88 +2025,86 @@ impl FlashNextTargetExecutor {
         Self::update_ple_prev_vec(keep, &mut self.ple_prev_tokens_pool[slot_id], committed_tokens);
     }
 
-    /// Uploads a single sequence's block table into row 0 of `d_batch_block_tables`.
-    /// Uses a host shadow for 0-byte H2D on 63/64 steady-state decode tokens and 4-byte H2D
-    /// append on page boundaries!
+    /// Uploads one sequence's block table into row `row` of `d_batch_block_tables`.
+    /// Uses `batch_bt_shadow[row]` for 0-byte H2D on 63/64 steady-state decode steps and 4-byte
+    /// H2D append on page boundaries across ALL `B = 1..=8` rows!
+    #[cfg(abyss_rocm)]
+    fn upload_block_table_row(
+        &mut self,
+        row: usize,
+        block_table: &[u32],
+        synced_already: &mut bool,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        let len = block_table.len();
+        let stride = self.max_pages_per_seq;
+        if len > stride {
+            return Err(format!(
+                "Row {} block table len {} exceeds max_pages_per_seq {}",
+                row, len, stride
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if block_table == self.batch_bt_shadow[row].as_slice() {
+            return Ok(());
+        }
+        let base = row * stride;
+        let prev_len = self.batch_bt_shadow[row].len();
+        if len > prev_len && &block_table[..prev_len] == self.batch_bt_shadow[row].as_slice() {
+            let dst =
+                &mut self.pinned_batch_block_tables.as_mut_slice()[base + prev_len..base + len];
+            for (d, &p) in dst.iter_mut().zip(&block_table[prev_len..len]) {
+                *d = p as i32;
+            }
+            self.d_batch_block_tables.copy_from_host_async_at(
+                base + prev_len,
+                &self.pinned_batch_block_tables.as_slice()[base + prev_len..base + len],
+                stream,
+            )?;
+            self.batch_bt_shadow[row].extend_from_slice(&block_table[prev_len..len]);
+            return Ok(());
+        }
+        if prev_len > 0 && !*synced_already {
+            stream.sync()?;
+            *synced_already = true;
+        }
+        let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[base..base + len];
+        for (d, &p) in dst.iter_mut().zip(block_table.iter()) {
+            *d = p as i32;
+        }
+        self.d_batch_block_tables.copy_from_host_async_at(
+            base,
+            &self.pinned_batch_block_tables.as_slice()[base..base + len],
+            stream,
+        )?;
+        self.batch_bt_shadow[row].clear();
+        self.batch_bt_shadow[row].extend_from_slice(block_table);
+        Ok(())
+    }
+
     #[cfg(abyss_rocm)]
     fn upload_single_block_table(
         &mut self,
         block_table: &[u32],
         stream: &HipStream,
     ) -> Result<(), String> {
-        if block_table.len() > self.max_pages_per_seq {
-            return Err(format!(
-                "Block table len {} exceeds max_pages_per_seq {}",
-                block_table.len(),
-                self.max_pages_per_seq
-            ));
-        }
-        if block_table == self.b1_bt_shadow.as_slice() {
-            return Ok(());
-        }
-        let prev_len = self.b1_bt_shadow.len();
-        if block_table.len() == prev_len + 1
-            && &block_table[..prev_len] == self.b1_bt_shadow.as_slice()
-        {
-            let new_page = block_table[prev_len] as i32;
-            self.pinned_batch_block_tables.as_mut_slice()[prev_len] = new_page;
-            self.d_batch_block_tables.copy_from_host_async_at(
-                prev_len,
-                &self.pinned_batch_block_tables.as_slice()[prev_len..prev_len + 1],
-                stream,
-            )?;
-            self.b1_bt_shadow.push(block_table[prev_len]);
-            return Ok(());
-        }
-        if !self.b1_bt_shadow.is_empty() {
-            stream.sync()?;
-        }
-        let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[..block_table.len()];
-        for (i, &p) in block_table.iter().enumerate() {
-            dst[i] = p as i32;
-        }
-        self.d_batch_block_tables.copy_from_host_async_at(
-            0,
-            &self.pinned_batch_block_tables.as_slice()[..block_table.len()],
-            stream,
-        )?;
-        self.b1_bt_shadow.clear();
-        self.b1_bt_shadow.extend_from_slice(block_table);
-        Ok(())
+        let mut synced = false;
+        self.upload_block_table_row(0, block_table, &mut synced, stream)
     }
 
-    /// Uploads `B <= 8` per-sequence block tables into `[B, max_pages_per_seq]` on GPU.
+    /// Uploads `B <= 8` per-sequence block tables into `[B, max_pages_per_seq]` on GPU using
+    /// the 8-row `batch_bt_shadow` (0 B H2D on 63/64 steps, 4 B H2D on page append!).
     #[cfg(abyss_rocm)]
     fn upload_batch_block_tables(
         &mut self,
         items: &[BatchedDecodeItem<'_>],
         stream: &HipStream,
     ) -> Result<(), String> {
-        if !self.b1_bt_shadow.is_empty() {
-            stream.sync()?;
-            self.b1_bt_shadow.clear();
-        }
-        let stride = self.max_pages_per_seq;
+        let mut synced = false;
         for (b, item) in items.iter().enumerate() {
-            let bt = item.block_table;
-            if bt.len() > stride {
-                return Err(format!(
-                    "Batch item {} block table len {} exceeds max_pages_per_seq {}",
-                    b,
-                    bt.len(),
-                    stride
-                ));
-            }
-            let row_off = b * stride;
-            let dst = &mut self.pinned_batch_block_tables.as_mut_slice()[row_off..row_off + bt.len()];
-            for (i, &p) in bt.iter().enumerate() {
-                dst[i] = p as i32;
-            }
-            self.d_batch_block_tables.copy_from_host_async_at(
-                row_off,
-                &self.pinned_batch_block_tables.as_slice()[row_off..row_off + bt.len()],
-                stream,
-            )?;
+            self.upload_block_table_row(b, item.block_table, &mut synced, stream)?;
         }
         Ok(())
     }
@@ -2202,6 +2265,51 @@ impl FlashNextTargetExecutor {
         Ok(())
     }
 
+    /// Stage 2 for `PackedPaged` (`K = 2..=8` packed prefill OR `B = 2` batched verify):
+    /// hashes each segment against its own `ple_prev_tokens_pool[seg.slot_id]`, gathers ALL
+    /// `m_total * 16` rows in ONE parallel NVMe call behind Layer 0 GPU compute, and async-uploads!
+    #[cfg(abyss_rocm)]
+    fn stage_packed_ple_h2d(
+        &mut self,
+        weights: &FlashNextWeights,
+        segments: &[FlashPackedSegment],
+        tokens: &[u32],
+        h2d_slot: usize,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if let Some(ref ple_table) = weights.ple_table {
+            let m_total = tokens.len();
+            let n_heads = ple_table.n_heads;
+            let n_rows = m_total * n_heads;
+            if self.host_ple_row_ids.len() < n_rows {
+                self.host_ple_row_ids.resize(n_rows, 0);
+            }
+            for seg in segments {
+                let prev_slice = &self.ple_prev_tokens_pool[seg.slot_id];
+                let tok_slice = &tokens[seg.offset..seg.offset + seg.len];
+                ple_table.hash_sequence_rows(
+                    prev_slice,
+                    tok_slice,
+                    &mut self.host_ple_row_ids
+                        [seg.offset * n_heads..(seg.offset + seg.len) * n_heads],
+                );
+            }
+            let ple_elems = m_total * self.ple_total_dim;
+            ple_table.gather_rows_into(
+                &self.host_ple_row_ids[..n_rows],
+                &mut self.pinned_ple[h2d_slot].as_mut_slice()[..ple_elems],
+            );
+            self.d_ple_emb.copy_from_host_async(
+                &self.pinned_ple[h2d_slot].as_slice()[..ple_elems],
+                stream,
+            )?;
+            self.ev_h2d[h2d_slot].record(stream)?;
+            self.h2d_recorded[h2d_slot] = true;
+            self.h2d_slot ^= 1;
+        }
+        Ok(())
+    }
+
     /// Ensures `d_qsa_idx_ws` has enough capacity for `(m, max_blocks)` without pre-allocating
     /// 128 MiB when running short contexts (`ctx = 4096`). Syncs stream and drops the old buffer
     /// first to guarantee zero async use-after-free and avoid transient 2x peak memory.
@@ -2216,7 +2324,7 @@ impl FlashNextTargetExecutor {
         if need > self.d_qsa_idx_ws.byte_len() {
             stream.sync()?;
             self.graph_rest = None;
-            self.batched_b1_graph_rest = None;
+            self.batched_graphs_rest.clear();
             self.d_qsa_idx_ws = DeviceBuf::alloc(0)?;
             self.d_qsa_idx_ws = DeviceBuf::alloc(need)?;
         }
@@ -2370,6 +2478,7 @@ impl FlashNextTargetExecutor {
                 (base_pos + m) > self.idx_top_k_blocks * 4 + 3
             }
             FlashNextDispatchMode::BatchedPaged { use_sparse, .. } => use_sparse,
+            FlashNextDispatchMode::PackedPaged { .. } => false, // evaluated per-segment
         };
 
         let shexp_offsets_ptr = unsafe { self.d_shexp_offsets_table.as_ptr().add(m * 2) };
@@ -2403,11 +2512,27 @@ impl FlashNextTargetExecutor {
             //     Overlapped host PLE hash/NVMe gather executes right here while Layer 0 runs on GPU!
             if let Some(ple) = layer.ple {
                 if !ple_staged {
-                    let pool_slot = match dispatch_mode {
-                        FlashNextDispatchMode::SingleSeqPaged { slot_id, .. } => Some(slot_id),
-                        _ => None,
-                    };
-                    self.stage_ple_h2d_for_slot(weights, pool_slot, tokens, h2d_slot, stream)?;
+                    match dispatch_mode {
+                        FlashNextDispatchMode::PackedPaged {
+                            segments,
+                            n_segments,
+                        } => {
+                            let segs = unsafe { std::slice::from_raw_parts(segments, n_segments) };
+                            self.stage_packed_ple_h2d(weights, segs, tokens, h2d_slot, stream)?;
+                        }
+                        FlashNextDispatchMode::SingleSeqPaged { slot_id, .. } => {
+                            self.stage_ple_h2d_for_slot(
+                                weights,
+                                Some(slot_id),
+                                tokens,
+                                h2d_slot,
+                                stream,
+                            )?;
+                        }
+                        _ => {
+                            self.stage_ple_h2d_for_slot(weights, None, tokens, h2d_slot, stream)?;
+                        }
+                    }
                     ple_staged = true;
                 }
                 let sp = self.profiler.mark_start(stream);
@@ -2444,6 +2569,65 @@ impl FlashNextTargetExecutor {
                             },
                             "qwen4_ple_forward_batched",
                         )?;
+                    }
+                    FlashNextDispatchMode::PackedPaged {
+                        segments,
+                        n_segments,
+                    } => {
+                        let segs = unsafe { std::slice::from_raw_parts(segments, n_segments) };
+                        for seg in segs {
+                            let ple_hist_ptr = unsafe {
+                                self.ple_conv_hist
+                                    .as_mut_ptr()
+                                    .add(seg.slot_id * self.ple_conv_slot_stride_floats)
+                            };
+                            let norm_save = if update_state {
+                                std::ptr::null_mut()
+                            } else {
+                                unsafe {
+                                    self.ple_norm_verify
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.hc_dim)
+                                }
+                            };
+                            let seg_hc_in =
+                                unsafe { self.d_res_hc.as_ptr().add(seg.offset * self.hc_dim) };
+                            let seg_hc_out =
+                                unsafe { self.d_res_hc.as_mut_ptr().add(seg.offset * self.hc_dim) };
+                            let seg_ple_emb = unsafe {
+                                self.d_ple_emb.as_ptr().add(seg.offset * self.ple_total_dim)
+                            };
+                            hip_check(
+                                unsafe {
+                                    qwen4_ple_forward(
+                                        seg_hc_in,
+                                        seg_ple_emb,
+                                        ple.ple_key.dev_ptr,
+                                        ple.ple_key.dtype_id(),
+                                        ple.ple_value.dev_ptr,
+                                        ple.ple_value.dtype_id(),
+                                        ple.ple_norm_key.as_f32_ptr(),
+                                        ple.ple_norm_query.as_f32_ptr(),
+                                        ple.ple_norm_conv.as_f32_ptr(),
+                                        ple.ple_conv1d.dev_ptr,
+                                        ple.ple_conv1d.dtype_id(),
+                                        ple_hist_ptr,
+                                        seg_hc_out,
+                                        norm_save,
+                                        self.d_ple_ws.as_mut_void_ptr(),
+                                        seg.len as i32,
+                                        hc_i32,
+                                        embd_i32,
+                                        self.ple_conv_kernel as i32,
+                                        self.ple_ngram_size as i32,
+                                        eps,
+                                        if update_state { 1 } else { 0 },
+                                        st,
+                                    )
+                                },
+                                "qwen4_ple_forward (packed)",
+                            )?;
+                        }
                     }
                     FlashNextDispatchMode::Linear { .. }
                     | FlashNextDispatchMode::SingleSeqPaged { .. } => {
@@ -2790,6 +2974,116 @@ impl FlashNextTargetExecutor {
                                     },
                                     "qwen4_deltanet_decode",
                                 )?;
+                            }
+                        }
+                        FlashNextDispatchMode::PackedPaged {
+                            segments,
+                            n_segments,
+                        } => {
+                            let segs = unsafe { std::slice::from_raw_parts(segments, n_segments) };
+                            for seg in segs {
+                                let seg_m = seg.len as i32;
+                                let conv_hist_ptr = unsafe {
+                                    self.dn_conv_hist.as_mut_ptr().add(
+                                        seg.slot_id * self.dn_conv_slot_stride_floats
+                                            + dn_idx * 3 * self.dn_conv_dim,
+                                    )
+                                };
+                                let state_ptr = unsafe {
+                                    self.dn_states.as_mut_ptr().add(
+                                        seg.slot_id * self.dn_state_slot_stride_bytes
+                                            + dn_idx * self.dn_state_layer_bytes,
+                                    ) as *mut c_void
+                                };
+                                let seg_qkv =
+                                    unsafe { qkv_dst.add(seg.offset * self.dn_conv_dim) };
+                                let seg_conv_out =
+                                    unsafe { conv_out_dst.add(seg.offset * self.dn_conv_dim) };
+                                let seg_z = unsafe {
+                                    self.d_dn_z.as_ptr().add(seg.offset * self.dn_val_dim)
+                                };
+                                let seg_alpha =
+                                    unsafe { alpha_dst.add(seg.offset * self.dn_v_heads) };
+                                let seg_beta =
+                                    unsafe { beta_dst.add(seg.offset * self.dn_v_heads) };
+                                let seg_core_out = unsafe {
+                                    self.d_dn_core_out
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.dn_val_dim)
+                                };
+                                if is_prefill {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_deltanet_conv1d_prefill(
+                                                seg_qkv,
+                                                dn.ssm_conv1d.as_f32_ptr(),
+                                                conv_hist_ptr,
+                                                seg_conv_out,
+                                                self.dn_conv_dim as i32,
+                                                seg_m,
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_deltanet_conv1d_prefill (packed)",
+                                    )?;
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_deltanet_prefill(
+                                                seg_conv_out,
+                                                seg_z,
+                                                seg_alpha,
+                                                seg_beta,
+                                                dn.ssm_dt_bias.as_f32_ptr(),
+                                                dn.ssm_a.as_f32_ptr(),
+                                                dn.ssm_norm.as_f32_ptr(),
+                                                state_ptr,
+                                                state_f16,
+                                                seg_core_out,
+                                                seg_m,
+                                                eps,
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_deltanet_prefill (packed)",
+                                    )?;
+                                } else {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_deltanet_conv1d_decode(
+                                                seg_qkv,
+                                                dn.ssm_conv1d.as_f32_ptr(),
+                                                conv_hist_ptr,
+                                                seg_conv_out,
+                                                self.dn_conv_dim as i32,
+                                                seg_m,
+                                                if update_state { 1 } else { 0 },
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_deltanet_conv1d_decode (packed)",
+                                    )?;
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_deltanet_decode(
+                                                seg_conv_out,
+                                                seg_z,
+                                                seg_alpha,
+                                                seg_beta,
+                                                dn.ssm_dt_bias.as_f32_ptr(),
+                                                dn.ssm_a.as_f32_ptr(),
+                                                dn.ssm_norm.as_f32_ptr(),
+                                                state_ptr,
+                                                state_f16,
+                                                seg_core_out,
+                                                seg_m,
+                                                eps,
+                                                if update_state { 1 } else { 0 },
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_deltanet_decode (packed)",
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -3297,6 +3591,239 @@ impl FlashNextTargetExecutor {
                                     },
                                     "qwen4_qsa_sparse_attn_paged",
                                 )?;
+                            }
+                        }
+                        FlashNextDispatchMode::PackedPaged {
+                            segments,
+                            n_segments,
+                        } => {
+                            let segs = unsafe { std::slice::from_raw_parts(segments, n_segments) };
+                            for seg in segs {
+                                let seg_m = seg.len as i32;
+                                let d_bt = unsafe {
+                                    self.d_batch_block_tables
+                                        .as_ptr()
+                                        .add(seg.bt_row * self.max_pages_per_seq)
+                                };
+                                let idx_tail_ptr = unsafe {
+                                    self.qsa_idx_tail.as_mut_ptr().add(
+                                        seg.slot_id * self.qsa_idx_tail_slot_stride_floats
+                                            + qsa_idx * 3 * self.idx_head_dim,
+                                    )
+                                };
+                                let seg_q_full = unsafe {
+                                    self.d_qsa_q_full
+                                        .as_ptr()
+                                        .add(seg.offset * self.qsa_q_full_dim)
+                                };
+                                let seg_k =
+                                    unsafe { self.d_qsa_k.as_ptr().add(seg.offset * self.qsa_kv_dim) };
+                                let seg_v =
+                                    unsafe { self.d_qsa_v.as_ptr().add(seg.offset * self.qsa_kv_dim) };
+                                let seg_q_rot = unsafe {
+                                    self.d_qsa_q_rot
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.qsa_q_dim)
+                                };
+                                let seg_q_proj = unsafe {
+                                    self.d_qsa_q_proj
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.qsa_q_dim)
+                                };
+                                let seg_gate = unsafe {
+                                    self.d_qsa_gate
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.qsa_q_dim)
+                                };
+                                let seg_idx_q = unsafe {
+                                    self.d_qsa_idx_q
+                                        .as_ptr()
+                                        .add(seg.offset * self.idx_q_dim)
+                                };
+                                let seg_idx_k_raw = unsafe {
+                                    idx_k_raw_dst.add(seg.offset * self.idx_head_dim)
+                                };
+                                let seg_idx_q_rot = unsafe {
+                                    self.d_qsa_idx_q_rot
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.idx_q_dim)
+                                };
+                                let seg_attn_out = unsafe {
+                                    self.d_qsa_attn_out
+                                        .as_mut_ptr()
+                                        .add(seg.offset * self.qsa_q_dim)
+                                };
+
+                                if self.kv_type == KvCacheType::TurboQuant4 {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_qsa_prep_and_store_turbo4_paged(
+                                                seg_q_full,
+                                                seg_k,
+                                                seg_v,
+                                                qsa.attn_q_norm.as_f32_ptr(),
+                                                qsa.attn_k_norm.as_f32_ptr(),
+                                                std::ptr::null(),
+                                                self.d_tq_params.as_ptr(),
+                                                seg_q_rot,
+                                                seg_q_proj,
+                                                seg_gate,
+                                                k_cache_ptr,
+                                                v_cache_ptr,
+                                                d_bt,
+                                                seg_m,
+                                                seg.base_pos as i32,
+                                                eps,
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_qsa_prep_and_store_turbo4_paged (packed)",
+                                    )?;
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_qsa_prep_and_store_paged(
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                std::ptr::null(),
+                                                std::ptr::null_mut(),
+                                                std::ptr::null_mut(),
+                                                std::ptr::null_mut(),
+                                                std::ptr::null_mut(),
+                                                d_bt,
+                                                seg_idx_q,
+                                                seg_idx_k_raw,
+                                                qsa.indexer_q_norm.as_f32_ptr(),
+                                                qsa.indexer_k_norm.as_f32_ptr(),
+                                                seg_idx_q_rot,
+                                                idx_cache_ptr,
+                                                idx_tail_ptr,
+                                                self.idx_kv_code,
+                                                self.idx_kv_code,
+                                                seg_m,
+                                                seg.base_pos as i32,
+                                                eps,
+                                                if update_state { 1 } else { 0 },
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_qsa_prep_and_store_paged(idx_only, packed)",
+                                    )?;
+                                } else {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_qsa_prep_and_store_paged(
+                                                seg_q_full,
+                                                seg_k,
+                                                seg_v,
+                                                qsa.attn_q_norm.as_f32_ptr(),
+                                                qsa.attn_k_norm.as_f32_ptr(),
+                                                std::ptr::null(),
+                                                seg_q_rot,
+                                                seg_gate,
+                                                k_cache_ptr,
+                                                v_cache_ptr,
+                                                d_bt,
+                                                seg_idx_q,
+                                                seg_idx_k_raw,
+                                                qsa.indexer_q_norm.as_f32_ptr(),
+                                                qsa.indexer_k_norm.as_f32_ptr(),
+                                                seg_idx_q_rot,
+                                                idx_cache_ptr,
+                                                idx_tail_ptr,
+                                                self.kv_code,
+                                                self.idx_kv_code,
+                                                seg_m,
+                                                seg.base_pos as i32,
+                                                eps,
+                                                if update_state { 1 } else { 0 },
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_qsa_prep_and_store_paged (packed)",
+                                    )?;
+                                }
+
+                                let seg_need_sparse =
+                                    (seg.base_pos + seg.len) > self.idx_top_k_blocks * 4 + 3;
+                                let (sel_ptr, n_sel_ptr) =
+                                    if seg_need_sparse && qsa.compress_ratio > 0 {
+                                        hip_check(
+                                            unsafe {
+                                                qwen4_qsa_indexer_topk_paged(
+                                                    seg_idx_q_rot as *const f32,
+                                                    idx_cache_ptr as *const c_void,
+                                                    d_bt,
+                                                    self.d_qsa_sel_blocks.as_mut_ptr(),
+                                                    self.d_qsa_n_sel.as_mut_ptr(),
+                                                    self.d_qsa_idx_ws.as_mut_void_ptr(),
+                                                    self.idx_kv_code,
+                                                    seg_m,
+                                                    seg.base_pos as i32,
+                                                    self.idx_top_k_blocks as i32,
+                                                    st,
+                                                )
+                                            },
+                                            "qwen4_qsa_indexer_topk_paged (packed)",
+                                        )?;
+                                        (
+                                            self.d_qsa_sel_blocks.as_ptr(),
+                                            self.d_qsa_n_sel.as_ptr(),
+                                        )
+                                    } else {
+                                        (std::ptr::null(), std::ptr::null())
+                                    };
+
+                                if self.kv_type == KvCacheType::TurboQuant4 {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_qsa_sparse_attn_turbo4_paged(
+                                                seg_q_rot as *const f32,
+                                                seg_q_proj as *const f32,
+                                                seg_gate as *const f32,
+                                                k_cache_ptr as *const c_void,
+                                                v_cache_ptr as *const c_void,
+                                                d_bt,
+                                                sel_ptr,
+                                                n_sel_ptr,
+                                                self.d_tq_params.as_ptr(),
+                                                seg_attn_out,
+                                                self.d_qsa_attn_ws.as_mut_void_ptr(),
+                                                self.d_qsa_attn_ws.byte_len(),
+                                                seg_m,
+                                                seg.base_pos as i32,
+                                                self.idx_top_k_blocks as i32,
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_qsa_sparse_attn_turbo4_paged (packed)",
+                                    )?;
+                                } else {
+                                    hip_check(
+                                        unsafe {
+                                            qwen4_qsa_sparse_attn_paged(
+                                                seg_q_rot as *const f32,
+                                                seg_gate as *const f32,
+                                                k_cache_ptr as *const c_void,
+                                                v_cache_ptr as *const c_void,
+                                                d_bt,
+                                                sel_ptr,
+                                                n_sel_ptr,
+                                                seg_attn_out,
+                                                self.d_qsa_attn_ws.as_mut_void_ptr(),
+                                                self.d_qsa_attn_ws.byte_len(),
+                                                self.kv_code,
+                                                seg_m,
+                                                seg.base_pos as i32,
+                                                self.idx_top_k_blocks as i32,
+                                                st,
+                                            )
+                                        },
+                                        "qwen4_qsa_sparse_attn_paged (packed)",
+                                    )?;
+                                }
                             }
                         }
                         FlashNextDispatchMode::Linear {
@@ -4926,6 +5453,7 @@ impl FlashNextTargetExecutor {
         weights: &FlashNextWeights,
         b: usize,
         fast_gpu_greedy: bool,
+        run_gpu_top256: bool,
         stream: &HipStream,
     ) -> Result<(), String> {
         let st = stream.raw();
@@ -4983,6 +5511,23 @@ impl FlashNextTargetExecutor {
                 st,
                 "lm_head(batch_full)",
             )?;
+            if run_gpu_top256 {
+                hip_check(
+                    unsafe {
+                        qwen4_logits_sample_top256_batched(
+                            self.d_logits.as_ptr(),
+                            self.d_sample_params.as_ptr(),
+                            self.d_sample_part_max.as_mut_ptr(),
+                            self.d_sample_part_argmax.as_mut_ptr(),
+                            self.d_sample_out.as_mut_ptr(),
+                            b as i32,
+                            self.vocab as i32,
+                            st,
+                        )
+                    },
+                    "qwen4_logits_sample_top256_batched",
+                )?;
+            }
         }
         self.profiler
             .mark_end(ProfileStage::LmHead, sp_lm, stream);
@@ -4990,7 +5535,8 @@ impl FlashNextTargetExecutor {
     }
 
     /// Runs a paged prefill chunk (`1..=prefill_cap` tokens) for `slot_id` starting at `start_pos`.
-    /// When `want_logits` is `true`, computes and returns full FP32 logits for ONLY the last token.
+    /// When `want_logits` is `true`, returns either `PrefillOutput::GreedyToken` (zero-logits fused
+    /// GPU argmax when `fast_gpu_greedy == true`) or `PrefillOutput::FullLogits` for the last token.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_prefill_chunk_paged(
         &mut self,
@@ -5000,9 +5546,10 @@ impl FlashNextTargetExecutor {
         start_pos: usize,
         block_table: &[u32],
         want_logits: bool,
+        fast_gpu_greedy: bool,
         capture_features: bool,
         stream: &HipStream,
-    ) -> Result<Option<Vec<f32>>, String> {
+    ) -> Result<Option<PrefillOutput>, String> {
         #[cfg(not(abyss_rocm))]
         {
             let _ = (
@@ -5012,6 +5559,7 @@ impl FlashNextTargetExecutor {
                 start_pos,
                 block_table,
                 want_logits,
+                fast_gpu_greedy,
                 capture_features,
                 stream,
             );
@@ -5099,32 +5647,306 @@ impl FlashNextTargetExecutor {
                 },
                 "qwen4_output_hc_mix(paged_prefill)",
             )?;
-            dispatch_lm_head_logits(
-                &weights.output_weight,
-                self.d_final_embd.as_ptr(),
-                self.d_logits.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                1,
-                self.vocab as i32,
-                self.embd as i32,
-                st,
-                "lm_head(paged_prefill)",
-            )?;
-            self.d_logits.copy_to_host_async(
-                &mut self.pinned_logits.as_mut_slice()[..self.vocab],
-                stream,
-            )?;
-            stream.sync()?;
-            Ok(Some(self.pinned_logits.as_slice()[..self.vocab].to_vec()))
+            if fast_gpu_greedy {
+                dispatch_lm_head_logits(
+                    &weights.output_weight,
+                    self.d_final_embd.as_ptr(),
+                    std::ptr::null_mut(),
+                    self.d_argmax_id.as_mut_ptr(),
+                    self.d_argmax_val.as_mut_ptr(),
+                    self.d_lm_ws.as_mut_void_ptr(),
+                    1,
+                    self.vocab as i32,
+                    self.embd as i32,
+                    st,
+                    "lm_head(paged_prefill_argmax)",
+                )?;
+                self.d_argmax_id
+                    .copy_to_host_async(&mut self.pinned_argmax_id.as_mut_slice()[..1], stream)?;
+                stream.sync()?;
+                Ok(Some(PrefillOutput::GreedyToken(
+                    self.pinned_argmax_id.as_slice()[0],
+                )))
+            } else {
+                dispatch_lm_head_logits(
+                    &weights.output_weight,
+                    self.d_final_embd.as_ptr(),
+                    self.d_logits.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    1,
+                    self.vocab as i32,
+                    self.embd as i32,
+                    st,
+                    "lm_head(paged_prefill)",
+                )?;
+                self.d_logits.copy_to_host_async(
+                    &mut self.pinned_logits.as_mut_slice()[..self.vocab],
+                    stream,
+                )?;
+                stream.sync()?;
+                Ok(Some(PrefillOutput::FullLogits(
+                    self.pinned_logits.as_slice()[..self.vocab].to_vec(),
+                )))
+            }
         }
     }
 
-    /// Replayable 2-Graph (`batched_b1_graph_l0` + overlapped CPU PLE gather +
-    /// `batched_b1_graph_rest`) `B = 1` paged decode fast path!
-    /// Never recaptures across positions or slots (reads `d_batch_pos`, `d_batch_slot_ids`, and
-    /// `d_batch_block_tables` dynamically on GPU).
+    /// Unified 2-Graph (`batched_graphs_l0` + overlapped parallel NVMe PLE gather +
+    /// `batched_graphs_rest`) `B = 1..=8` paged decode core with HIP-Graph-safe exact GPU Top-256
+    /// stochastic sampling!
+    #[cfg(abyss_rocm)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_paged_decode_core(
+        &mut self,
+        weights: &FlashNextWeights,
+        tokens: &[u32],
+        slot_ids_usize: &[usize],
+        h2d_slot: usize,
+        use_sparse: bool,
+        fixed_n_splits: i32,
+        all_fast_greedy: bool,
+        capture_features: bool,
+        samplings: &[ExtendedSamplingParams],
+        recent_tokens: &[&[u32]],
+        rngs: &mut [&mut PhiloxRng],
+        stream: &HipStream,
+    ) -> Result<Vec<u32>, String> {
+        let b = tokens.len();
+        if !all_fast_greedy {
+            let sp = self.pinned_sample_params.as_mut_slice();
+            for i in 0..b {
+                let (t, delta) = gpu_top256_row_params(&samplings[i]);
+                sp[i * 2] = t;
+                sp[i * 2 + 1] = delta;
+            }
+            self.d_sample_params.copy_from_host_async(
+                &self.pinned_sample_params.as_slice()[..b * 2],
+                stream,
+            )?;
+        }
+
+        let can_graph = self.use_hip_graph
+            && !self.profiler.enabled
+            && weights.layers.len() >= 2
+            && weights.layers[0].ple.is_none()
+            && matches!(weights.layers[0].attn, FlashNextAttnKind::DeltaNet(_));
+
+        let mode_graph = FlashNextDispatchMode::BatchedPaged {
+            use_sparse,
+            fixed_n_splits,
+            is_graph: true,
+        };
+        let mode_eager = FlashNextDispatchMode::BatchedPaged {
+            use_sparse,
+            fixed_n_splits,
+            is_graph: false,
+        };
+
+        if can_graph {
+            let l0_key = (b, capture_features);
+            if !self.batched_graphs_l0.contains_key(&l0_key) {
+                stream.sync()?;
+                if self.batched_graphs_l0.len() >= MAX_CACHED_BATCHED_GRAPHS {
+                    self.batched_graphs_l0.clear();
+                }
+                match HipGraphExec::capture(stream, || {
+                    self.run_hc_init(b, stream)?;
+                    self.run_layers_range_with_mode(
+                        weights,
+                        0..1,
+                        tokens,
+                        h2d_slot,
+                        mode_graph,
+                        false,
+                        true,
+                        capture_features,
+                        true,
+                        stream,
+                    )
+                }) {
+                    Ok(exec) => {
+                        self.batched_graphs_l0.insert(l0_key, exec);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[flash-next] Paged B={} HIP Graph L0 capture failed ({}); falling back to eager",
+                            b, e
+                        );
+                        self.use_hip_graph = false;
+                        self.invalidate_decode_graphs();
+                    }
+                }
+            }
+
+            if let Some(g0) = self.batched_graphs_l0.get(&l0_key) {
+                g0.launch(stream)?;
+                // Overlap Layer-1 parallel NVMe PLE gather 100% behind GPU Layer 0!
+                self.stage_batch_ple_h2d(weights, slot_ids_usize, tokens, h2d_slot, stream)?;
+
+                let rest_key = FlashBatchedGraphKey {
+                    batch_size: b,
+                    use_sparse,
+                    fixed_n_splits,
+                    greedy: all_fast_greedy,
+                    capture_features,
+                };
+                if !self.batched_graphs_rest.contains_key(&rest_key) {
+                    stream.sync()?;
+                    if self.batched_graphs_rest.len() >= MAX_CACHED_BATCHED_GRAPHS {
+                        self.batched_graphs_rest.clear();
+                    }
+                    match HipGraphExec::capture(stream, || {
+                        self.run_layers_range_with_mode(
+                            weights,
+                            1..weights.layers.len(),
+                            tokens,
+                            h2d_slot,
+                            mode_graph,
+                            false,
+                            true,
+                            capture_features,
+                            true,
+                            stream,
+                        )?;
+                        self.run_output_and_lm_head_batch(
+                            weights,
+                            b,
+                            all_fast_greedy,
+                            true,
+                            stream,
+                        )
+                    }) {
+                        Ok(exec) => {
+                            self.batched_graphs_rest.insert(rest_key, exec);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[flash-next] Paged B={} HIP Graph L1..47 capture failed ({}); falling back to eager",
+                                b, e
+                            );
+                            self.use_hip_graph = false;
+                            self.invalidate_decode_graphs();
+                        }
+                    }
+                }
+                if let Some(gr) = self.batched_graphs_rest.get(&rest_key) {
+                    gr.launch(stream)?;
+                } else {
+                    self.run_layers_range_with_mode(
+                        weights,
+                        1..weights.layers.len(),
+                        tokens,
+                        h2d_slot,
+                        mode_eager,
+                        false,
+                        true,
+                        capture_features,
+                        true,
+                        stream,
+                    )?;
+                    self.run_output_and_lm_head_batch(weights, b, all_fast_greedy, true, stream)?;
+                }
+            } else {
+                self.run_hc_init(b, stream)?;
+                self.run_layers_range_with_mode(
+                    weights,
+                    0..1,
+                    tokens,
+                    h2d_slot,
+                    mode_eager,
+                    false,
+                    true,
+                    capture_features,
+                    true,
+                    stream,
+                )?;
+                self.stage_batch_ple_h2d(weights, slot_ids_usize, tokens, h2d_slot, stream)?;
+                self.run_layers_range_with_mode(
+                    weights,
+                    1..weights.layers.len(),
+                    tokens,
+                    h2d_slot,
+                    mode_eager,
+                    false,
+                    true,
+                    capture_features,
+                    true,
+                    stream,
+                )?;
+                self.run_output_and_lm_head_batch(weights, b, all_fast_greedy, true, stream)?;
+            }
+        } else {
+            self.run_hc_init(b, stream)?;
+            self.run_layers_range_with_mode(
+                weights,
+                0..1,
+                tokens,
+                h2d_slot,
+                mode_eager,
+                false,
+                true,
+                capture_features,
+                true,
+                stream,
+            )?;
+            self.stage_batch_ple_h2d(weights, slot_ids_usize, tokens, h2d_slot, stream)?;
+            self.run_layers_range_with_mode(
+                weights,
+                1..weights.layers.len(),
+                tokens,
+                h2d_slot,
+                mode_eager,
+                false,
+                true,
+                capture_features,
+                true,
+                stream,
+            )?;
+            self.run_output_and_lm_head_batch(weights, b, all_fast_greedy, true, stream)?;
+        }
+
+        for i in 0..b {
+            self.update_ple_prev_tokens_slot(slot_ids_usize[i], &tokens[i..i + 1]);
+        }
+
+        if all_fast_greedy {
+            self.d_argmax_id
+                .copy_to_host_async(&mut self.pinned_argmax_id.as_mut_slice()[..b], stream)?;
+            stream.sync()?;
+            Ok(self.pinned_argmax_id.as_slice()[..b].to_vec())
+        } else {
+            let n_words = b * GPU_TOP256_ROW_WORDS;
+            self.d_sample_out
+                .copy_to_host_async(&mut self.pinned_sample_out.as_mut_slice()[..n_words], stream)?;
+            stream.sync()?;
+            let mut out = Vec::with_capacity(b);
+            for i in 0..b {
+                let fast_tok = {
+                    let row_words = &self.pinned_sample_out.as_slice()
+                        [i * GPU_TOP256_ROW_WORDS..(i + 1) * GPU_TOP256_ROW_WORDS];
+                    sample_from_gpu_top256_row(row_words, &samplings[i], rngs[i])
+                };
+                let tok = if let Some(t) = fast_tok {
+                    t
+                } else {
+                    self.d_logits.copy_to_host_async_at(
+                        i * self.vocab,
+                        &mut self.pinned_logits.as_mut_slice()[..self.vocab],
+                        stream,
+                    )?;
+                    stream.sync()?;
+                    let row_mut = &mut self.pinned_logits.as_mut_slice()[..self.vocab];
+                    sample_token_from_logits(row_mut, &samplings[i], recent_tokens[i], rngs[i])
+                };
+                out.push(tok);
+            }
+            Ok(out)
+        }
+    }
+
+    /// Replayable 2-Graph `B = 1` paged decode fast path!
     #[allow(clippy::too_many_arguments)]
     pub fn forward_decode_b1_paged(
         &mut self,
@@ -5191,199 +6013,24 @@ impl FlashNextTargetExecutor {
                 &[slot_id as i32],
                 stream,
             )?;
-
-            let can_graph = self.use_hip_graph
-                && !self.profiler.enabled
-                && weights.layers.len() >= 2
-                && weights.layers[0].ple.is_none()
-                && matches!(weights.layers[0].attn, FlashNextAttnKind::DeltaNet(_));
-
-            let mode_graph = FlashNextDispatchMode::BatchedPaged {
+            let samplings = [*sampling];
+            let recent = [recent_tokens];
+            let mut rngs = [rng];
+            let toks = self.run_batched_paged_decode_core(
+                weights,
+                &[token],
+                &[slot_id],
+                h2d_slot,
                 use_sparse,
                 fixed_n_splits,
-                is_graph: true,
-            };
-            let mode_eager = FlashNextDispatchMode::BatchedPaged {
-                use_sparse,
-                fixed_n_splits,
-                is_graph: false,
-            };
-
-            if can_graph {
-                let mut l0_done = false;
-                let need_l0 = match self.batched_b1_graph_l0 {
-                    Some((cf, _)) => cf != capture_features,
-                    None => true,
-                };
-                if need_l0 {
-                    stream.sync()?;
-                    match HipGraphExec::capture(stream, || {
-                        self.run_hc_init(1, stream)?;
-                        self.run_layers_range_with_mode(
-                            weights,
-                            0..1,
-                            &[token],
-                            h2d_slot,
-                            mode_graph,
-                            false,
-                            true,
-                            capture_features,
-                            true,
-                            stream,
-                        )
-                    }) {
-                        Ok(exec) => {
-                            self.batched_b1_graph_l0 = Some((capture_features, exec));
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[flash-next] Paged B=1 HIP Graph L0 capture failed ({}); falling back to eager",
-                                e
-                            );
-                            self.use_hip_graph = false;
-                            self.invalidate_decode_graphs();
-                        }
-                    }
-                }
-                if let Some((_, ref g0)) = self.batched_b1_graph_l0 {
-                    g0.launch(stream)?;
-                    l0_done = true;
-                }
-
-                if l0_done {
-                    // Overlap Layer-1 CPU PLE hash+NVMe gather 100% behind GPU Layer 0!
-                    self.stage_batch_ple_h2d(weights, &[slot_id], &[token], h2d_slot, stream)?;
-
-                    let key = DecodeGraphKey {
-                        bucket,
-                        greedy: fast_gpu_greedy,
-                        capture_features,
-                    };
-                    let need_rest = match self.batched_b1_graph_rest {
-                        Some((k, _)) => k != key,
-                        None => true,
-                    };
-                    if need_rest {
-                        stream.sync()?;
-                        match HipGraphExec::capture(stream, || {
-                            self.run_layers_range_with_mode(
-                                weights,
-                                1..weights.layers.len(),
-                                &[token],
-                                h2d_slot,
-                                mode_graph,
-                                false,
-                                true,
-                                capture_features,
-                                true,
-                                stream,
-                            )?;
-                            self.run_output_and_lm_head_batch(weights, 1, fast_gpu_greedy, stream)
-                        }) {
-                            Ok(exec) => {
-                                self.batched_b1_graph_rest = Some((key, exec));
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[flash-next] Paged B=1 HIP Graph L1..47 capture failed ({}); falling back to eager",
-                                    e
-                                );
-                                self.use_hip_graph = false;
-                                self.invalidate_decode_graphs();
-                            }
-                        }
-                    }
-                    if let Some((_, ref gr)) = self.batched_b1_graph_rest {
-                        gr.launch(stream)?;
-                    } else {
-                        self.run_layers_range_with_mode(
-                            weights,
-                            1..weights.layers.len(),
-                            &[token],
-                            h2d_slot,
-                            mode_eager,
-                            false,
-                            true,
-                            capture_features,
-                            true,
-                            stream,
-                        )?;
-                        self.run_output_and_lm_head_batch(weights, 1, fast_gpu_greedy, stream)?;
-                    }
-                } else {
-                    self.run_hc_init(1, stream)?;
-                    self.run_layers_range_with_mode(
-                        weights,
-                        0..1,
-                        &[token],
-                        h2d_slot,
-                        mode_eager,
-                        false,
-                        true,
-                        capture_features,
-                        true,
-                        stream,
-                    )?;
-                    self.stage_batch_ple_h2d(weights, &[slot_id], &[token], h2d_slot, stream)?;
-                    self.run_layers_range_with_mode(
-                        weights,
-                        1..weights.layers.len(),
-                        &[token],
-                        h2d_slot,
-                        mode_eager,
-                        false,
-                        true,
-                        capture_features,
-                        true,
-                        stream,
-                    )?;
-                    self.run_output_and_lm_head_batch(weights, 1, fast_gpu_greedy, stream)?;
-                }
-            } else {
-                self.run_hc_init(1, stream)?;
-                self.run_layers_range_with_mode(
-                    weights,
-                    0..1,
-                    &[token],
-                    h2d_slot,
-                    mode_eager,
-                    false,
-                    true,
-                    capture_features,
-                    true,
-                    stream,
-                )?;
-                self.stage_batch_ple_h2d(weights, &[slot_id], &[token], h2d_slot, stream)?;
-                self.run_layers_range_with_mode(
-                    weights,
-                    1..weights.layers.len(),
-                    &[token],
-                    h2d_slot,
-                    mode_eager,
-                    false,
-                    true,
-                    capture_features,
-                    true,
-                    stream,
-                )?;
-                self.run_output_and_lm_head_batch(weights, 1, fast_gpu_greedy, stream)?;
-            }
-
-            self.update_ple_prev_tokens_slot(slot_id, &[token]);
-            if fast_gpu_greedy {
-                self.d_argmax_id
-                    .copy_to_host_async(&mut self.pinned_argmax_id.as_mut_slice()[..1], stream)?;
-                stream.sync()?;
-                Ok(self.pinned_argmax_id.as_slice()[0])
-            } else {
-                self.d_logits.copy_to_host_async(
-                    &mut self.pinned_logits.as_mut_slice()[..self.vocab],
-                    stream,
-                )?;
-                stream.sync()?;
-                let logits = &mut self.pinned_logits.as_mut_slice()[..self.vocab];
-                Ok(sample_token_from_logits(logits, sampling, recent_tokens, rng))
-            }
+                fast_gpu_greedy,
+                capture_features,
+                &samplings,
+                &recent,
+                &mut rngs,
+                stream,
+            )?;
+            Ok(toks[0])
         }
     }
 
@@ -5461,7 +6108,7 @@ impl FlashNextTargetExecutor {
                 weights.ple_table.is_none(),
                 stream,
             )?;
-            self.run_output_and_lm_head_batch(weights, m, fast_gpu_greedy, stream)?;
+            self.run_output_and_lm_head_batch(weights, m, fast_gpu_greedy, false, stream)?;
 
             if fast_gpu_greedy {
                 self.d_argmax_id
@@ -5493,9 +6140,24 @@ impl FlashNextTargetExecutor {
         accepted_tokens: &[u32],
         stream: &HipStream,
     ) -> Result<(), String> {
+        self.commit_verify_linear_slot_at(weights, slot_id, base_pos, 0, accepted_tokens, stream)
+    }
+
+    /// Commits `accepted_tokens` starting at row `raw_row_offset` of the verify staging buffers
+    /// (`raw_row_offset + accepted_tokens.len() <= MAX_VERIFY_M`) into `slot_id` — enables
+    /// zero-new-kernel `B = 2` batched `DFlash2` commit!
+    pub fn commit_verify_linear_slot_at(
+        &mut self,
+        weights: &FlashNextWeights,
+        slot_id: usize,
+        base_pos: usize,
+        raw_row_offset: usize,
+        accepted_tokens: &[u32],
+        stream: &HipStream,
+    ) -> Result<(), String> {
         #[cfg(not(abyss_rocm))]
         {
-            let _ = (weights, slot_id, base_pos, accepted_tokens, stream);
+            let _ = (weights, slot_id, base_pos, raw_row_offset, accepted_tokens, stream);
             return Err("ROCm support not compiled in".to_string());
         }
 
@@ -5504,14 +6166,14 @@ impl FlashNextTargetExecutor {
             let l = accepted_tokens.len();
             if slot_id >= self.max_slots {
                 return Err(format!(
-                    "commit_verify_linear_slot: slot_id {} >= max_slots {}",
+                    "commit_verify_linear_slot_at: slot_id {} >= max_slots {}",
                     slot_id, self.max_slots
                 ));
             }
-            if l == 0 || l > MAX_VERIFY_M {
+            if l == 0 || raw_row_offset + l > MAX_VERIFY_M {
                 return Err(format!(
-                    "Commit length L={} must be in 1..={}",
-                    l, MAX_VERIFY_M
+                    "Commit offset {} + len {} must be <= {}",
+                    raw_row_offset, l, MAX_VERIFY_M
                 ));
             }
             let st = stream.raw();
@@ -5539,12 +6201,38 @@ impl FlashNextTargetExecutor {
                     .add(slot_id * self.ple_conv_slot_stride_floats)
             };
 
+            let dn_qkv_src = unsafe {
+                self.dn_qkv_verify
+                    .as_ptr()
+                    .add(raw_row_offset * self.dn_conv_dim)
+            };
+            let dn_conv_out_src = unsafe {
+                self.dn_conv_out_verify
+                    .as_ptr()
+                    .add(raw_row_offset * self.dn_conv_dim)
+            };
+            let dn_alpha_src = unsafe {
+                self.dn_alpha_verify
+                    .as_ptr()
+                    .add(raw_row_offset * self.dn_v_heads)
+            };
+            let dn_beta_src = unsafe {
+                self.dn_beta_verify
+                    .as_ptr()
+                    .add(raw_row_offset * self.dn_v_heads)
+            };
+            let ple_norm_src = unsafe {
+                self.ple_norm_verify
+                    .as_ptr()
+                    .add(raw_row_offset * self.hc_dim)
+            };
+
             // 1. All 36 DeltaNet conv1d histories for slot_id
             hip_check(
                 unsafe {
                     qwen4_deltanet_conv1d_commit_batched(
                         dn_conv_slot_ptr,
-                        self.dn_qkv_verify.as_ptr(),
+                        dn_qkv_src,
                         self.n_dn_layers as i32,
                         self.dn_conv_dim as i32,
                         3 * self.dn_conv_dim,
@@ -5560,9 +6248,9 @@ impl FlashNextTargetExecutor {
             hip_check(
                 unsafe {
                     qwen4_deltanet_state_commit_batched(
-                        self.dn_conv_out_verify.as_ptr(),
-                        self.dn_alpha_verify.as_ptr(),
-                        self.dn_beta_verify.as_ptr(),
+                        dn_conv_out_src,
+                        dn_alpha_src,
+                        dn_beta_src,
                         self.dn_ssm_dt_ptrs.as_ptr() as *const *const f32,
                         self.dn_ssm_a_ptrs.as_ptr() as *const *const f32,
                         dn_state_slot_ptr,
@@ -5585,7 +6273,7 @@ impl FlashNextTargetExecutor {
                     unsafe {
                         qwen4_ple_conv_commit(
                             ple_conv_slot_ptr,
-                            self.ple_norm_verify.as_ptr(),
+                            ple_norm_src,
                             self.hc_dim as i32,
                             self.ple_conv_hist_len as i32,
                             l as i32,
@@ -5607,7 +6295,7 @@ impl FlashNextTargetExecutor {
                 let raw_ptr = unsafe {
                     self.qsa_idx_raw_verify
                         .as_ptr()
-                        .add(qsa_idx * MAX_VERIFY_M * self.idx_head_dim)
+                        .add((qsa_idx * MAX_VERIFY_M + raw_row_offset) * self.idx_head_dim)
                 };
                 hip_check(
                     unsafe {
@@ -5625,6 +6313,347 @@ impl FlashNextTargetExecutor {
 
             self.update_ple_prev_tokens_slot(slot_id, accepted_tokens);
             Ok(())
+        }
+    }
+
+    /// Rollback-safe `B = 2` batched `DFlash2` linear-chain verification (`L0 + L1 <= 8` tokens
+    /// across 2 independent sequences verified in ONE shared 48-layer MoE/GEMM/HC pass!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_verify_b2_paged(
+        &mut self,
+        weights: &FlashNextWeights,
+        slot_ids: [usize; 2],
+        tokens: [&[u32]; 2],
+        base_pos: [usize; 2],
+        block_tables: [&[u32]; 2],
+        capture_features: bool,
+        all_fast_greedy: bool,
+        stream: &HipStream,
+    ) -> Result<FlashNextVerifyOutput, String> {
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (
+                weights,
+                slot_ids,
+                tokens,
+                base_pos,
+                block_tables,
+                capture_features,
+                all_fast_greedy,
+                stream,
+            );
+            return Err("ROCm support not compiled in".to_string());
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let l0 = tokens[0].len();
+            let l1 = tokens[1].len();
+            let m = l0 + l1;
+            if !self.is_paged_pool {
+                return Err("forward_verify_b2_paged requires paged pool mode".to_string());
+            }
+            if l0 == 0 || l1 == 0 || m > MAX_VERIFY_M {
+                return Err(format!(
+                    "forward_verify_b2_paged: invalid lengths ({}, {}) sum={} (max {})",
+                    l0, l1, m, MAX_VERIFY_M
+                ));
+            }
+            let mut max_idx_blocks = 0usize;
+            for k in 0..2 {
+                if slot_ids[k] >= self.max_slots {
+                    return Err(format!(
+                        "forward_verify_b2_paged: slot_id {} >= max_slots {}",
+                        slot_ids[k], self.max_slots
+                    ));
+                }
+                let total_len = base_pos[k] + tokens[k].len();
+                if total_len > block_tables[k].len() * KV_PAGE_SIZE {
+                    return Err(format!(
+                        "forward_verify_b2_paged: seq {} end {} exceeds block table capacity {}",
+                        k,
+                        total_len,
+                        block_tables[k].len() * KV_PAGE_SIZE
+                    ));
+                }
+                if total_len > self.idx_top_k_blocks * 4 + 3 {
+                    max_idx_blocks = max_idx_blocks.max(total_len / 4);
+                }
+            }
+            if max_idx_blocks > 0 {
+                self.ensure_idx_workspace(MAX_VERIFY_M, max_idx_blocks, stream)?;
+            }
+
+            let mut synced = false;
+            self.upload_block_table_row(0, block_tables[0], &mut synced, stream)?;
+            self.upload_block_table_row(1, block_tables[1], &mut synced, stream)?;
+
+            let mut packed_toks = [0u32; MAX_VERIFY_M];
+            packed_toks[..l0].copy_from_slice(tokens[0]);
+            packed_toks[l0..m].copy_from_slice(tokens[1]);
+            let segs = [
+                FlashPackedSegment {
+                    slot_id: slot_ids[0],
+                    offset: 0,
+                    len: l0,
+                    base_pos: base_pos[0],
+                    bt_row: 0,
+                },
+                FlashPackedSegment {
+                    slot_id: slot_ids[1],
+                    offset: l0,
+                    len: l1,
+                    base_pos: base_pos[1],
+                    bt_row: 1,
+                },
+            ];
+
+            let h2d_slot = self.stage_embed_h2d(weights, &packed_toks[..m], stream)?;
+            self.run_hc_init(m, stream)?;
+            self.run_layers_range_with_mode(
+                weights,
+                0..weights.layers.len(),
+                &packed_toks[..m],
+                h2d_slot,
+                FlashNextDispatchMode::PackedPaged {
+                    segments: segs.as_ptr(),
+                    n_segments: 2,
+                },
+                false,
+                false,
+                capture_features,
+                weights.ple_table.is_none(),
+                stream,
+            )?;
+            self.run_output_and_lm_head_batch(weights, m, all_fast_greedy, false, stream)?;
+
+            if all_fast_greedy {
+                self.d_argmax_id
+                    .copy_to_host_async(&mut self.pinned_argmax_id.as_mut_slice()[..m], stream)?;
+                stream.sync()?;
+                Ok(FlashNextVerifyOutput::GreedyIds(
+                    self.pinned_argmax_id.as_slice()[..m].to_vec(),
+                ))
+            } else {
+                let elems = m * self.vocab;
+                self.d_logits
+                    .copy_to_host_async(&mut self.pinned_logits.as_mut_slice()[..elems], stream)?;
+                stream.sync()?;
+                Ok(FlashNextVerifyOutput::FullLogits {
+                    m,
+                    logits: self.pinned_logits.as_slice()[..elems].to_vec(),
+                })
+            }
+        }
+    }
+
+    /// Packs `K = 2..=8` prefilling sequences (`sum(len) <= prefill_cap`) into ONE shared
+    /// 48-layer MoE/GEMM/HC pass + ONE parallel NVMe PLE gather + ONE batched LM-head pass!
+    pub fn forward_prefill_packed_paged(
+        &mut self,
+        weights: &FlashNextWeights,
+        items: &[PackedPrefillItem<'_>],
+        stream: &HipStream,
+    ) -> Result<Vec<Option<PrefillOutput>>, String> {
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = (weights, items, stream);
+            return Err("ROCm support not compiled in".to_string());
+        }
+
+        #[cfg(abyss_rocm)]
+        {
+            let k = items.len();
+            if k == 0 {
+                return Ok(Vec::new());
+            }
+            if !self.is_paged_pool {
+                return Err("forward_prefill_packed_paged requires paged pool mode".to_string());
+            }
+            if k > MAX_VERIFY_M {
+                return Err(format!(
+                    "forward_prefill_packed_paged: k={} exceeds max {}",
+                    k, MAX_VERIFY_M
+                ));
+            }
+            let mut m_total = 0usize;
+            let mut max_idx_m = 0usize;
+            let mut max_idx_blocks = 0usize;
+            for (i, item) in items.iter().enumerate() {
+                if item.tokens.is_empty() {
+                    return Err(format!("forward_prefill_packed_paged: seg {} empty", i));
+                }
+                if item.slot_id >= self.max_slots {
+                    return Err(format!(
+                        "forward_prefill_packed_paged: seg {} slot_id {} >= max_slots {}",
+                        i, item.slot_id, self.max_slots
+                    ));
+                }
+                let total_len = item.start_pos + item.tokens.len();
+                if total_len > item.block_table.len() * KV_PAGE_SIZE {
+                    return Err(format!(
+                        "forward_prefill_packed_paged: seg {} end {} exceeds block table capacity {}",
+                        i,
+                        total_len,
+                        item.block_table.len() * KV_PAGE_SIZE
+                    ));
+                }
+                if total_len > self.idx_top_k_blocks * 4 + 3 {
+                    max_idx_m = max_idx_m.max(item.tokens.len().min(QSA_IDX_SLICE_M));
+                    max_idx_blocks = max_idx_blocks.max(total_len / 4);
+                }
+                m_total += item.tokens.len();
+            }
+            if m_total > self.prefill_cap {
+                return Err(format!(
+                    "forward_prefill_packed_paged: m_total {} exceeds prefill_cap {}",
+                    m_total, self.prefill_cap
+                ));
+            }
+            if max_idx_m > 0 {
+                self.ensure_idx_workspace(max_idx_m, max_idx_blocks, stream)?;
+            }
+
+            let mut synced = false;
+            let mut packed_toks = Vec::with_capacity(m_total);
+            let mut segs = [FlashPackedSegment {
+                slot_id: 0,
+                offset: 0,
+                len: 0,
+                base_pos: 0,
+                bt_row: 0,
+            }; MAX_VERIFY_M];
+            let mut lm_seg_indices = Vec::with_capacity(k);
+            let mut any_capture = false;
+            let mut off = 0usize;
+
+            for (i, item) in items.iter().enumerate() {
+                self.upload_block_table_row(i, item.block_table, &mut synced, stream)?;
+                packed_toks.extend_from_slice(item.tokens);
+                segs[i] = FlashPackedSegment {
+                    slot_id: item.slot_id,
+                    offset: off,
+                    len: item.tokens.len(),
+                    base_pos: item.start_pos,
+                    bt_row: i,
+                };
+                if item.want_logits {
+                    lm_seg_indices.push(i);
+                }
+                if item.draft_slot.is_some() {
+                    any_capture = true;
+                }
+                off += item.tokens.len();
+            }
+
+            let h2d_slot = self.stage_embed_h2d(weights, &packed_toks, stream)?;
+            self.run_hc_init(m_total, stream)?;
+            self.run_layers_range_with_mode(
+                weights,
+                0..weights.layers.len(),
+                &packed_toks,
+                h2d_slot,
+                FlashNextDispatchMode::PackedPaged {
+                    segments: segs.as_ptr(),
+                    n_segments: k,
+                },
+                true,
+                true,
+                any_capture,
+                weights.ple_table.is_none(),
+                stream,
+            )?;
+            for item in items {
+                self.update_ple_prev_tokens_slot(item.slot_id, item.tokens);
+            }
+
+            let mut results: Vec<Option<PrefillOutput>> = (0..k).map(|_| None).collect();
+            if !lm_seg_indices.is_empty() {
+                let st = stream.raw();
+                let k_lm = lm_seg_indices.len();
+                // Compute output_hc_mix for each finishing segment directly into `d_final_embd[lm_idx]`
+                // so ONE single LM-head weight read serves ALL finishing subagents!
+                for (lm_idx, &seg_idx) in lm_seg_indices.iter().enumerate() {
+                    let last_row = segs[seg_idx].offset + segs[seg_idx].len - 1;
+                    let last_hc_ptr = unsafe { self.d_res_hc.as_ptr().add(last_row * self.hc_dim) };
+                    let dst_embd_ptr =
+                        unsafe { self.d_final_embd.as_mut_ptr().add(lm_idx * self.embd) };
+                    hip_check(
+                        unsafe {
+                            qwen4_output_hc_mix(
+                                last_hc_ptr,
+                                weights.output_hc.norm.as_f32_ptr(),
+                                weights.output_hc.down.dev_ptr,
+                                weights.output_hc.down.dtype_id(),
+                                weights.output_hc.up.dev_ptr,
+                                weights.output_hc.up.dtype_id(),
+                                dst_embd_ptr,
+                                self.d_hc_ws.as_mut_void_ptr(),
+                                1,
+                                self.hc_count as i32,
+                                self.embd as i32,
+                                self.hc_low_rank as i32,
+                                weights.spec.rms_norm_eps,
+                                st,
+                            )
+                        },
+                        "qwen4_output_hc_mix(packed_prefill)",
+                    )?;
+                }
+
+                let all_fast_greedy = lm_seg_indices.iter().all(|&i| items[i].fast_gpu_greedy);
+                if all_fast_greedy {
+                    dispatch_lm_head_logits(
+                        &weights.output_weight,
+                        self.d_final_embd.as_ptr(),
+                        std::ptr::null_mut(),
+                        self.d_argmax_id.as_mut_ptr(),
+                        self.d_argmax_val.as_mut_ptr(),
+                        self.d_lm_ws.as_mut_void_ptr(),
+                        k_lm as i32,
+                        self.vocab as i32,
+                        self.embd as i32,
+                        st,
+                        "lm_head(packed_prefill_argmax)",
+                    )?;
+                    self.d_argmax_id.copy_to_host_async(
+                        &mut self.pinned_argmax_id.as_mut_slice()[..k_lm],
+                        stream,
+                    )?;
+                    stream.sync()?;
+                    for (lm_idx, &seg_idx) in lm_seg_indices.iter().enumerate() {
+                        results[seg_idx] = Some(PrefillOutput::GreedyToken(
+                            self.pinned_argmax_id.as_slice()[lm_idx],
+                        ));
+                    }
+                } else {
+                    dispatch_lm_head_logits(
+                        &weights.output_weight,
+                        self.d_final_embd.as_ptr(),
+                        self.d_logits.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        k_lm as i32,
+                        self.vocab as i32,
+                        self.embd as i32,
+                        st,
+                        "lm_head(packed_prefill)",
+                    )?;
+                    let elems = k_lm * self.vocab;
+                    self.d_logits.copy_to_host_async(
+                        &mut self.pinned_logits.as_mut_slice()[..elems],
+                        stream,
+                    )?;
+                    stream.sync()?;
+                    let slice = self.pinned_logits.as_slice();
+                    for (lm_idx, &seg_idx) in lm_seg_indices.iter().enumerate() {
+                        let row = &slice[lm_idx * self.vocab..(lm_idx + 1) * self.vocab];
+                        results[seg_idx] = Some(PrefillOutput::FullLogits(row.to_vec()));
+                    }
+                }
+            }
+            Ok(results)
         }
     }
 
@@ -5683,6 +6712,7 @@ impl FlashNextTargetExecutor {
             let mut positions = [0i32; MAX_VERIFY_M];
             let mut slot_ids_i32 = [0i32; MAX_VERIFY_M];
             let mut slot_ids_usize = [0usize; MAX_VERIFY_M];
+            let mut samplings = [ExtendedSamplingParams::default(); MAX_VERIFY_M];
             let mut max_pos = 0usize;
             let mut all_fast_greedy = true;
 
@@ -5705,41 +6735,35 @@ impl FlashNextTargetExecutor {
                 positions[i] = it.pos as i32;
                 slot_ids_i32[i] = it.slot_id as i32;
                 slot_ids_usize[i] = it.slot_id;
+                samplings[i] = it.sampling;
                 max_pos = max_pos.max(it.pos);
                 all_fast_greedy &= it.sampling.is_fast_gpu_greedy();
             }
 
-            let use_sparse = (max_pos + 1) > self.idx_top_k_blocks * 4 + 3;
-            let fixed_n_splits: i32 = if self.kv_type == KvCacheType::TurboQuant4 {
-                let eff_blks = if use_sparse {
-                    self.idx_top_k_blocks + 1
-                } else {
-                    (max_pos + 4) / 4
-                };
-                if eff_blks < 32 {
-                    1
-                } else {
-                    let want = (64 + 2 * b - 1) / (2 * b);
-                    let by_work = eff_blks / 16;
-                    want.min(by_work).clamp(1, 32) as i32
+            // Use 3 stable Split-K buckets (matching DecodeGraphBucket) so B = 2..=8 HIP Graphs
+            // NEVER recapture as context length grows across dense & sparse regimes!
+            let bucket = DecodeGraphBucket::for_pos(max_pos, self.idx_top_k_blocks);
+            let use_sparse = bucket.use_sparse();
+            let fixed_n_splits: i32 = match (bucket, self.kv_type) {
+                (DecodeGraphBucket::DenseShort, _) => 1,
+                (DecodeGraphBucket::DenseMid, KvCacheType::TurboQuant4) => {
+                    ((64 + 2 * b - 1) / (2 * b)).clamp(2, 16) as i32
                 }
-            } else {
-                let max_attend = if use_sparse {
-                    self.idx_top_k_blocks * 4 + 3
-                } else {
-                    max_pos + 1
-                };
-                if max_attend < 256 {
-                    1
-                } else {
-                    let target = if b <= 4 { 8 } else { 4 };
-                    let cap = max_attend / 64;
-                    target.min(cap).clamp(1, 20) as i32
+                (DecodeGraphBucket::SparseLong, KvCacheType::TurboQuant4) => {
+                    ((64 + 2 * b - 1) / (2 * b)).clamp(4, 32) as i32
+                }
+                (DecodeGraphBucket::DenseMid | DecodeGraphBucket::SparseLong, _) => {
+                    if b <= 4 {
+                        8
+                    } else {
+                        4
+                    }
                 }
             };
 
             if use_sparse {
-                self.ensure_idx_workspace(b, self.max_seq_idx_blocks, stream)?;
+                // Always size for MAX_VERIFY_M so d_qsa_idx_ws never reallocates across batch sizes!
+                self.ensure_idx_workspace(MAX_VERIFY_M, self.max_seq_idx_blocks, stream)?;
             }
 
             self.upload_batch_block_tables(items, stream)?;
@@ -5751,75 +6775,20 @@ impl FlashNextTargetExecutor {
                 stream,
             )?;
 
-            let mode = FlashNextDispatchMode::BatchedPaged {
+            self.run_batched_paged_decode_core(
+                weights,
+                &tokens[..b],
+                &slot_ids_usize[..b],
+                h2d_slot,
                 use_sparse,
                 fixed_n_splits,
-                is_graph: false,
-            };
-
-            self.run_hc_init(b, stream)?;
-            self.run_layers_range_with_mode(
-                weights,
-                0..1,
-                &tokens[..b],
-                h2d_slot,
-                mode,
+                all_fast_greedy,
                 false,
-                true,
-                false,
-                true,
+                &samplings[..b],
+                recent_tokens,
+                rngs,
                 stream,
-            )?;
-            // Parallel NVMe PLE gather across all B sequences overlapped behind GPU Layer 0!
-            self.stage_batch_ple_h2d(
-                weights,
-                &slot_ids_usize[..b],
-                &tokens[..b],
-                h2d_slot,
-                stream,
-            )?;
-            self.run_layers_range_with_mode(
-                weights,
-                1..weights.layers.len(),
-                &tokens[..b],
-                h2d_slot,
-                mode,
-                false,
-                true,
-                false,
-                true,
-                stream,
-            )?;
-            self.run_output_and_lm_head_batch(weights, b, all_fast_greedy, stream)?;
-
-            for i in 0..b {
-                self.update_ple_prev_tokens_slot(slot_ids_usize[i], &tokens[i..i + 1]);
-            }
-
-            if all_fast_greedy {
-                self.d_argmax_id
-                    .copy_to_host_async(&mut self.pinned_argmax_id.as_mut_slice()[..b], stream)?;
-                stream.sync()?;
-                Ok(self.pinned_argmax_id.as_slice()[..b].to_vec())
-            } else {
-                let elems = b * self.vocab;
-                self.d_logits
-                    .copy_to_host_async(&mut self.pinned_logits.as_mut_slice()[..elems], stream)?;
-                stream.sync()?;
-                let mut out = Vec::with_capacity(b);
-                let logits_all = self.pinned_logits.as_mut_slice();
-                for i in 0..b {
-                    let row = &mut logits_all[i * self.vocab..(i + 1) * self.vocab];
-                    let tok = sample_token_from_logits(
-                        row,
-                        &items[i].sampling,
-                        recent_tokens[i],
-                        rngs[i],
-                    );
-                    out.push(tok);
-                }
-                Ok(out)
-            }
+            )
         }
     }
 }

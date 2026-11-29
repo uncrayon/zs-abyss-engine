@@ -530,6 +530,26 @@ int inkling_flash_attn_batched(
     inkling_stream_t stream
 );
 
+// HIP-Graph-safe exact GPU Top-256 candidate extractor for stochastic sampling (B = 1..8).
+// d_sample_params: [B * 2] FP32 interleaved (temp, thresh_delta <= 0).
+// d_out_packed: [B * 516] uint32_t per row:
+//   [0]=max_logit bits, [1]=argmax_id, [2]=sum_exp bits, [3]=cand_count (>256 => overflow),
+//   [4..260]=cand_ids, [260..516]=cand_vals bits.
+#define INKLING_SAMPLE_TOP256_CAP       256
+#define INKLING_SAMPLE_TOP256_SPLITS    32
+#define INKLING_SAMPLE_TOP256_ROW_WORDS 516
+
+int inkling_logits_sample_top256_batched(
+    const float* d_logits,          // [B, V] FP32
+    const float* d_sample_params,   // [B * 2] FP32 (temp, thresh_delta)
+    float* d_part_max,              // [B * 32] FP32 scratch
+    uint32_t* d_part_argmax,        // [B * 32] uint32_t scratch
+    uint32_t* d_out_packed,         // [B * 516] uint32_t packed output
+    int B,                          // 1..8
+    int V,                          // vocab_unpadded
+    inkling_stream_t stream
+);
+
 #ifdef __cplusplus
 }
 #endif

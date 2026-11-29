@@ -5806,9 +5806,25 @@ int qwen4_ple_forward(
         ? norm_out_save_opt
         : reinterpret_cast<float*>(base + s_key + s_val + s_gated);
 
-    int rc = ops_gemm_f32(w_ple_key, key_type, ple_emb, key, M, hc_dim, n_embd, 0, stream);
+    const bool key_q8 = M <= 8 && (n_embd & 31) == 0
+        && ops_type_supports_q8_1(key_type)
+        && (M > 1 || qwen4_native_type_is_supported(key_type));
+    const bool val_q8 = M <= 8 && (n_embd & 31) == 0
+        && ops_type_supports_q8_1(val_type)
+        && (M > 1 || qwen4_native_type_is_supported(val_type));
+    int rc = 0;
+    if (key_q8 || val_q8) {
+        // Reuse `gated` scratch (`M * hc * n_embd * 4 B >= M * (n_embd/32) * 40 B`) before k_ple_gate_and_norm.
+        rc = qwen4_quantize_x_q8_1(ple_emb, gated, M, n_embd, stream);
+        if (rc != 0) return rc;
+    }
+    rc = key_q8
+        ? ops_gemm_q8_1(w_ple_key, key_type, gated, key, M, hc_dim, n_embd, 0, stream)
+        : ops_gemm_f32(w_ple_key, key_type, ple_emb, key, M, hc_dim, n_embd, 0, stream);
     if (rc != 0) return rc;
-    rc = ops_gemm_f32(w_ple_value, val_type, ple_emb, val, M, n_embd, n_embd, 0, stream);
+    rc = val_q8
+        ? ops_gemm_q8_1(w_ple_value, val_type, gated, val, M, n_embd, n_embd, 0, stream)
+        : ops_gemm_f32(w_ple_value, val_type, ple_emb, val, M, n_embd, n_embd, 0, stream);
     if (rc != 0) return rc;
 
     hipLaunchKernelGGL(k_ple_gate_and_norm, dim3(M, hc), dim3(256), 0, st,
@@ -6671,9 +6687,25 @@ int qwen4_ple_forward_batched(
     auto* gated = reinterpret_cast<float*>(base + s_key + s_val);
     auto* norm  = reinterpret_cast<float*>(base + s_key + s_val + s_gated);
 
-    int rc = ops_gemm_f32(w_ple_key, key_type, ple_emb, key, B, hc_dim, n_embd, 0, stream);
+    const bool key_q8 = (n_embd & 31) == 0
+        && ops_type_supports_q8_1(key_type)
+        && (B > 1 || qwen4_native_type_is_supported(key_type));
+    const bool val_q8 = (n_embd & 31) == 0
+        && ops_type_supports_q8_1(val_type)
+        && (B > 1 || qwen4_native_type_is_supported(val_type));
+    int rc = 0;
+    if (key_q8 || val_q8) {
+        // Reuse `gated` scratch (`B * hc * n_embd * 4 B >= B * (n_embd/32) * 40 B`) before k_ple_gate_and_norm.
+        rc = qwen4_quantize_x_q8_1(ple_emb, gated, B, n_embd, stream);
+        if (rc != 0) return rc;
+    }
+    rc = key_q8
+        ? ops_gemm_q8_1(w_ple_key, key_type, gated, key, B, hc_dim, n_embd, 0, stream)
+        : ops_gemm_f32(w_ple_key, key_type, ple_emb, key, B, hc_dim, n_embd, 0, stream);
     if (rc != 0) return rc;
-    rc = ops_gemm_f32(w_ple_value, val_type, ple_emb, val, B, n_embd, n_embd, 0, stream);
+    rc = val_q8
+        ? ops_gemm_q8_1(w_ple_value, val_type, gated, val, B, n_embd, n_embd, 0, stream)
+        : ops_gemm_f32(w_ple_value, val_type, ple_emb, val, B, n_embd, n_embd, 0, stream);
     if (rc != 0) return rc;
 
     hipLaunchKernelGGL(k_ple_gate_and_norm, dim3(B, hc), dim3(256), 0, st,
@@ -7302,6 +7334,176 @@ int qwen4_qsa_sparse_attn_batched(
         partial_o, partial_m, partial_l, gate_opt, attn_out, fixed_n_splits);
     return static_cast<int>(hipGetLastError());
 #undef LAUNCH_QSA_BAT
+}
+
+} // extern "C"
+
+namespace {
+
+__global__ __launch_bounds__(256, 2)
+void k_qwen4_sample_top256_pass1(
+    const float* __restrict__ d_logits,
+    float* __restrict__ d_part_max,
+    uint32_t* __restrict__ d_part_argmax,
+    uint32_t* __restrict__ d_out_packed,
+    int V
+) {
+    const int split = int(blockIdx.x);
+    const int row   = int(blockIdx.y);
+    const int tid   = int(threadIdx.x);
+
+    const float* logits = d_logits + size_t(row) * size_t(V);
+    const int stride = QWEN4_SAMPLE_TOP256_SPLITS * 256;
+
+    float best_v = -INFINITY;
+    uint32_t best_id = 0xFFFFFFFFu;
+    for (int i = split * 256 + tid; i < V; i += stride) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && uint32_t(i) < best_id)) {
+            best_v = v;
+            best_id = uint32_t(i);
+        }
+    }
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_id[256];
+    s_val[tid] = best_v;
+    s_id[tid]  = best_id;
+    __syncthreads();
+
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float ov = s_val[tid + off];
+            const uint32_t oid = s_id[tid + off];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oid < s_id[tid])) {
+                s_val[tid] = ov;
+                s_id[tid]  = oid;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        d_part_max[row * QWEN4_SAMPLE_TOP256_SPLITS + split]    = s_val[0];
+        d_part_argmax[row * QWEN4_SAMPLE_TOP256_SPLITS + split] = s_id[0];
+        if (split == 0) {
+            uint32_t* row_out = d_out_packed + size_t(row) * QWEN4_SAMPLE_TOP256_ROW_WORDS;
+            reinterpret_cast<float*>(row_out)[2] = 0.0f;
+            row_out[3] = 0u;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_qwen4_sample_top256_pass2(
+    const float* __restrict__ d_logits,
+    const float* __restrict__ d_sample_params,
+    const float* __restrict__ d_part_max,
+    const uint32_t* __restrict__ d_part_argmax,
+    uint32_t* __restrict__ d_out_packed,
+    int V
+) {
+    const int split = int(blockIdx.x);
+    const int row   = int(blockIdx.y);
+    const int tid   = int(threadIdx.x);
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_id[32];
+    if (tid < QWEN4_SAMPLE_TOP256_SPLITS) {
+        s_val[tid] = d_part_max[row * QWEN4_SAMPLE_TOP256_SPLITS + tid];
+        s_id[tid]  = d_part_argmax[row * QWEN4_SAMPLE_TOP256_SPLITS + tid];
+    }
+    __syncthreads();
+
+    for (int off = 16; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float ov = s_val[tid + off];
+            const uint32_t oid = s_id[tid + off];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oid < s_id[tid])) {
+                s_val[tid] = ov;
+                s_id[tid]  = oid;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_max = s_val[0];
+    const uint32_t g_argmax = (s_id[0] == 0xFFFFFFFFu) ? 0u : s_id[0];
+    uint32_t* row_out = d_out_packed + size_t(row) * QWEN4_SAMPLE_TOP256_ROW_WORDS;
+    if (split == 0 && tid == 0) {
+        reinterpret_cast<float*>(row_out)[0] = g_max;
+        row_out[1] = g_argmax;
+    }
+
+    const float temp = d_sample_params[row * 2 + 0];
+    if (!(temp > 1e-6f) || !isfinite(g_max)) {
+        return;
+    }
+
+    const float inv_temp = 1.0f / temp;
+    const float cutoff   = g_max + d_sample_params[row * 2 + 1];
+    const float* logits  = d_logits + size_t(row) * size_t(V);
+    uint32_t* cand_ids   = row_out + 4;
+    float* cand_vals     = reinterpret_cast<float*>(row_out + 4 + QWEN4_SAMPLE_TOP256_CAP);
+
+    float local_sum = 0.0f;
+    const int stride = QWEN4_SAMPLE_TOP256_SPLITS * 256;
+    for (int i = split * 256 + tid; i < V; i += stride) {
+        const float v = logits[i];
+        const float scaled = (v - g_max) * inv_temp;
+        if (scaled > -20.0f) {
+            local_sum += expf(scaled);
+            if (v >= cutoff) {
+                if (*reinterpret_cast<const volatile uint32_t*>(row_out + 3) <= uint32_t(QWEN4_SAMPLE_TOP256_CAP)) {
+                    const uint32_t pos = atomicAdd(row_out + 3, 1u);
+                    if (pos < uint32_t(QWEN4_SAMPLE_TOP256_CAP)) {
+                        cand_ids[pos]  = uint32_t(i);
+                        cand_vals[pos] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    s_val[tid] = local_sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_val[tid] += s_val[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && s_val[0] > 0.0f) {
+        atomicAdd(reinterpret_cast<float*>(row_out + 2), s_val[0]);
+    }
+}
+
+} // anonymous namespace
+
+extern "C" {
+
+int qwen4_logits_sample_top256_batched(
+    const float* d_logits,
+    const float* d_sample_params,
+    float* d_part_max,
+    uint32_t* d_part_argmax,
+    uint32_t* d_out_packed,
+    int B,
+    int V,
+    qwen4_stream_t stream
+) {
+    if (!d_logits || !d_sample_params || !d_part_max || !d_part_argmax || !d_out_packed ||
+        B <= 0 || B > 8 || V <= 0) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 grid(QWEN4_SAMPLE_TOP256_SPLITS, B);
+    hipLaunchKernelGGL(k_qwen4_sample_top256_pass1, grid, dim3(256), 0, st,
+        d_logits, d_part_max, d_part_argmax, d_out_packed, V);
+    hipLaunchKernelGGL(k_qwen4_sample_top256_pass2, grid, dim3(256), 0, st,
+        d_logits, d_sample_params, d_part_max, d_part_argmax, d_out_packed, V);
+    return static_cast<int>(hipGetLastError());
 }
 
 } // extern "C"

@@ -1,7 +1,7 @@
 # Continuous Batching & Multi-Agent Serving (Architecture & Certification)
 
-!!! success "Status: Implemented & Strix Halo (`gfx1151`) GPU-Certified (Phase 1 + Phase 2)"
-    The shared engine-agnostic serving core (`src/paged_kv.rs`, `src/scheduler.rs`, `src/serving.rs`, `src/sampler.rs`), **Phase 1 (`Inkling-2-Mini`)**, and **Phase 2 (`Qwen3.8-Flash-Next`)** are implemented and certified on AMD Strix Halo (`Radeon 8060S Graphics`, `gfx1151`) across both `turbo4` and `q8_0` KV quantization with **zero external Cargo crates**, **zero leaked KV pages/slots**, and **zero `B=1` regression**.
+!!! success "Status: Implemented & Strix Halo (`gfx1151`) GPU-Certified (Phase 1 + Phase 2 + Tier A & Tier B Zero-Loss Optimizations)"
+    The shared engine-agnostic serving core (`src/paged_kv.rs`, `src/scheduler.rs`, `src/serving.rs`, `src/sampler.rs`), **Phase 1 (`Inkling-2-Mini`)**, **Phase 2 (`Qwen3.8-Flash-Next`)**, and **Tier A + Tier B zero-quality-loss speed optimizations** are implemented and certified on AMD Strix Halo (`Radeon 8060S Graphics`, `gfx1151`) across both `turbo4` and `q8_0` KV quantization with **zero external Cargo crates**, **zero leaked KV pages/slots**, and **`+10.3%` faster `B=1` `DFlash2` than single-stream CLI**.
 
 ---
 
@@ -183,10 +183,10 @@ Therefore, the scheduler uses **Interleaved Chunked Prefill** rather than mixing
   - Existing `M`-token ops (`RMSNorm`, `QKV/O GEMM`, `MoE Router`, `MoE W13/W2`, `LM Head`, `Block-AttnRes`, `loop_ctrl`) require **zero kernel changes**.
   - Only **KV Store + Paged Attention** (indexed by `block_table[b]`, `pos[b]`) and **Recurrent ops** (`sconv`/SWA or `DeltaNet`/Conv1D, indexed by `slot_id[b]`) need `B`-sequence dispatch.
 - **Prefill Chunk Tick (`M = 512` or `1024`, 1 sequence at a time):** Slices long incoming prompts (`32K–250K`) into `512`-token chunks (`~230–600 ms` on Strix Halo, `~15–30 ms` on MI300X), alternating with `2–4` batched decode ticks so active streaming users never freeze.
-- **Adaptive `DFlash2` Gating:**
-  - `running_seqs == 1` → `DFlash2` `M=8` enabled.
-  - `running_seqs == 2` → configurable (`M=1` default; benchmark `M=2..4` optionally).
-  - `running_seqs >= 3` → `M=1` pure continuous batching (`100%` token utilization, zero wasted MoE experts on rejected drafts).
+- **Adaptive `DFlash2` Gating (Tier B 2-Slot Pool):**
+  - `running_seqs == 1` → `B = 1` `DFlash2` (`M <= 8`, HIP-Graph-captured 5-layer drafter).
+  - `running_seqs == 2` → `B = 2` Batched `DFlash2` (`2` independent drafter SWA slots, `M_0 + M_1 <= 8` verified in ONE shared MoE/GEMM/HC pass; disableable via `ABYSS_B2_DFLASH=0`).
+  - `running_seqs >= 3` → `M = B <= 8` replayable Batched HIP Graph decode + exact GPU Top-256 sampler (`100%` token utilization, zero wasted MoE experts on rejected drafts).
 - **Graceful Preemption (Anti-OOM Safety Net):**
   - Default `--max-seqs 8` (overflow requests wait cleanly in FIFO/priority queue).
   - If running sequences grow past `95%` of `--kv-pool-gb` with zero evictable `ref_cnt == 0` pages remaining, the scheduler preempts the newest/lowest-priority running sequence (releasing its pages back to the pool and returning it to the front of the waiting queue) so active sequences complete cleanly instead of raising `hipErrorOutOfMemory`.
@@ -278,3 +278,49 @@ All measurements below were captured directly on **AMD Strix Halo (`Radeon 8060S
 - **Hermes Multi-Wave Subagent Churn:** Across all four certified runs (`80` total concurrent subagents across `20` waves), every subagent hit `100%` of its shared system/tool prefix (`4,096` tok on Inkling, `4,672` tok on Flash-Next), completed without OOM or eviction of the sleeping deep Parent, and returned `/v1/metrics` to `running_seqs = 0, active_slots_used = 0, kv_pages_pinned = 0, kv_pages_private = 0`.
 - **Explicit Session Purge (`DELETE /v1/cache/sessions/{key}`):** Verified reclaiming `518–1,146` private parent pages (`176–355 MiB` of Host-RAM recurrent checkpoints) in `< 1 ms` while preserving the shared Radix system prefix for subsequent subagents.
 - **Standard OpenAI Endpoints:** Verified concurrent streaming on both `POST /v1/chat/completions` and `POST /v1/responses` (including `previous_response_id` stateful chaining) plus instant mid-stream TCP disconnect cancellation.
+
+---
+
+## 11. Tier A & Tier B Zero-Quality-Loss Optimizations (Certified)
+
+All nine optimizations below are **mathematically lossless** (zero approximation, zero extra Cargo crates, zero quality loss) and independently toggleable via runtime environment variables:
+
+### Tier A — Scheduler, Prefill, Batched HIP Graphs & GPU Sampling
+
+1. **Skip `DFlash2` Prefill Feature Capture/Injection Before `prompt_len - 2048`:** Because the `DFlash2` SWA ring only retains the trailing `2,048` tokens, earlier prefill chunks skip target feature extraction and 5-layer drafter K/V injection completely.
+2. **Dynamic Prefill Chunk Sizing & Short-Prompt Fast Path:** Expands prefill chunks to backend optimal (`1024` for `Inkling`, `2048` for `Flash-Next`) whenever `decoding_seqs == 0` while preserving `--prefill-chunk 512` during decode interleaving; skips the `< 192`-token `TurnEnd` split so short prompts complete in a single pass.
+3. **Fused GPU Greedy Argmax on Final Prefill Chunk:** Returns `PrefillOutput::GreedyToken` (`4 B` D2H) instead of copying full `200K–248K` vocab logits when `temperature == 0` and no penalties apply.
+4. **Replayable Batched HIP Graphs (`B = 1..=8`) + 8-Row Block-Table Shadow:** Captures full multi-sequence decode graphs for both `Inkling` and `Flash-Next` (`ABYSS_HIP_GRAPH=0` to disable), maintaining an 8-row host shadow table so `63/64` steps require `0 B` H2D and page-append steps copy only `4 B`.
+5. **Exact HIP-Graph-Safe GPU Top-256 Sampler (`T > 0`):** Performs exact GPU Top-256 reduction (`~2 KiB` D2H) inside the batched graph with an automatic exact full-vocab D2H fallback whenever `top_p` tail probability requires `> 256` candidates — eliminating the `4 MiB` D2H + CPU vocab scan stall at `T > 0`.
+6. **Pre-Allocated Pinned DMA for Recurrent Checkpoints:** Uses pre-allocated `PinnedBuf<u8>` DMA in `snapshot_slot_compact` and `restore_slot_compact` for both engines.
+
+### Tier B — Drafter HIP Graphs, `B = 2` Batched `DFlash2`, Packed Prefill & `Q8_1` PLE
+
+7. **HIP-Graph-Captured 5-Layer `DFlash2` Drafter + 2-Slot `B = 2` Batched `DFlash2`:**
+   - Captures the 5-layer `DFlash2` noise block (`M = 8`) into replayable HIP Graphs keyed by `(slot, fixed_n_splits)` using a 12-byte device metadata header (`[base_pos, swa_len, anchor_token]`; toggle: `ABYSS_DFLASH_HIP_GRAPH=0`).
+   - Adds a 2-slot `DFlash2` SWA ring pool (`~86 MiB` total) and `PackedPaged` `forward_verify_b2_paged` + `commit_verify_linear_slot_at` to verify **two concurrent users (`M_0 <= 4` + `M_1 <= 4`, total `<= 8` tokens) in ONE shared MoE/GEMM/HC pass** with exact lossless rejection sampling (toggle: `ABYSS_B2_DFLASH=0`; telemetry: `b2_spec_steps_total`).
+8. **Packed Multi-Sequence Batched Prefill (`prefill_packed_paged`):** Packs `K = 2..=8` prefilling sequences (up to `effective_chunk` total tokens) into ONE shared MoE/GEMM/HC/AttnRes pass plus ONE batched LM-head pass for all finishing segments, amortizing short prompts and `< 64`-token `TurnEnd` tails across concurrent subagents (toggle: `ABYSS_PACKED_PREFILL=0`; telemetry: `packed_prefill_batches_total`).
+9. **`Flash-Next` Layer-1 PLE `Q8_1` `sudot4` Acceleration:** Accelerates `w_ple_key` and `w_ple_value` GEMMs with `q8_1` `sudot4` in both `qwen4_ple_forward` (`M <= 8`) and `qwen4_ple_forward_batched` (`B <= 8`), reusing existing `gated` scratch with zero extra VRAM.
+
+### Certified Strix Halo (`gfx1151`) Progression: Baseline → Tier A → Tier B
+
+All runs measured on **AMD Strix Halo (`Radeon 8060S Graphics`, `gfx1151`)** with `--ctx-size 262144 --max-seqs 8 --prefill-chunk 512`, `turbo4` KV (`--dn-state-f16` for `Flash-Next`), and verified **`0` leaked pages/slots**:
+
+| Model & Benchmark | Phase 1/2 Baseline | Tier A | **Tier B (Final)** | Total Gain vs Baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Inkling-2-Mini` (`26B`, `turbo4`)** | | | | |
+| Short-Prompt Cold TTFT (`48` tok) | `~390 ms` | `200.1–251.0 ms` | **`226.4–246.3 ms`** | **`-37%` to `-42%`** |
+| `B = 1` `DFlash2` (`prompt=48, gen=96`) | `47.74 t/s` *(CLI `48.20`)* | `51.37 t/s` | **`53.18 t/s`** | **`+11.4%`** *(`+10.3%` > CLI)* |
+| `B = 2` Concurrent (`T = 0.0` / `T = 0.7`, `gen=128`) | `~44–52 t/s` *(plain `M=1`)* | `~46–54 t/s` | **`61.54` / `68.25 t/s` pure** *(`34.6 + 33.6 t/s/u`)* | **`+26%` to `+31%`** |
+| `B = 4` Steady-State (`T = 0.0` / `T = 0.7`, `gen=128`) | `74.56 t/s` *(`gen=96`)* | `75.02 t/s` (`82.0` pure) | **`77.61` / `76.61 t/s`** *(`82.82` / `81.52` pure)* | **`+4.1%`** *(`0` `T>0` tax)* |
+| 4-User Mixed (`T = 0.7`) + Cancel | `71.19 t/s` | — | **`75.62 t/s`** | **`+6.2%`** |
+| Hermes 5 Waves (`20` subagents) + Deep Parent Wake | `~10.9 s/wave` | `10.61 s/wave` (`18.1 t/s`) | **`9.96–10.03 s/wave` (`19.2 t/s`)** · `145K` wake **`746.9 ms` (`465×`)** | **`-8.4%`/wave** (`0` leaks) |
+| **`Qwen3.8-Flash-Next` (`177B`, `turbo4`, `--dn-state-f16`)** | | | | |
+| Short-Prompt Cold TTFT (`81` tok) | `409.6 ms` | `250.2–312.6 ms` | **`254.7–286.2 ms`** | **`-30%` to `-38%`** |
+| Deep Parent Cold Prefill (`78K–116K` tok) | `629.1 tok/s` (`124.0 s` @ `78K`) | `734.9 tok/s` (`106.2 s` @ `78K`) | **`715.1 tok/s`** *(@ `116.6K`)* | **`+13.7%` to `+16.8%`** |
+| `B = 1` `DFlash2` (`prompt=81, gen=96`) | — | `35.72 t/s` | **`39.18 t/s`** *(`41.51 t/s` @ `gen=128`)* | **`+9.7%` vs Tier A** |
+| `B = 2` Concurrent (`T = 0.0` / `T = 0.7`, `gen=128`) | `~38–42 t/s` *(plain `M=1`)* | `~40–45 t/s` | **`52.62` / `61.15 t/s` pure** *(`27.7 + 33.5 t/s/u`)* | **`+35%` to `+45%`** |
+| `B = 4` Batched (`T = 0.0`, `gen=96`) | `50.10 t/s` | `57.86 t/s` | **`61.51 t/s`** | **`+22.8%`** |
+| `B = 4` Steady-State (`T = 0.0` / `T = 0.7`, `gen=128`) | `~50–52 t/s` | `60.60` / `60.91 t/s` (`68.4` pure) | **`64.89` / `64.57 t/s`** *(`71.07` / `70.62` pure)* | **`+25%` to `+30%`** |
+| 4-User Mixed (`T = 0.7`) + Cancel | `48.80 t/s` | `54.74 t/s` | **`62.23 t/s`** | **`+27.5%`** |
+| Hermes 5 Waves (`20` subagents) + Deep Parent Wake | `~19.1 s/wave` | `18.64–18.79 s/wave` (`10.3 t/s`) | **`17.46–17.53 s/wave` (`11.0 t/s`)** · `116.6K` wake **`238.6 ms` (`683×`)** | **`-8.4%`/wave** (`0` leaks) |

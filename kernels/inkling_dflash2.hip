@@ -938,6 +938,7 @@ void k_inkling_dflash_qk_rope_and_cache(
     int t_start,
     int n_active,
     int base_pos,
+    const int32_t* __restrict__ d_base_pos_opt,
     int ring_write_pos,
     int ring_cap,
     float rope_theta,
@@ -950,6 +951,7 @@ void k_inkling_dflash_qk_rope_and_cache(
     if (local_t >= n_active) return;
 
     const int tok  = t_start + local_t;
+    const int eff_base_pos = (d_base_pos_opt != nullptr) ? *d_base_pos_opt : base_pos;
     const int lane = tid & 31;
     const int wave = tid >> 5;
 
@@ -962,7 +964,7 @@ void k_inkling_dflash_qk_rope_and_cache(
 
     auto apply_rope = [&]() {
         if (tid < half_rot) {
-            const double p = (pos_opt != nullptr) ? double(pos_opt[tok]) : double(base_pos + tok);
+            const double p = (pos_opt != nullptr) ? double(pos_opt[tok]) : double(eff_base_pos + tok);
             const double freq = THETA_10K
                 ? DF_ROPE_10K_FREQ_F64[tid]
                 : pow(double(rope_theta), -double(2 * tid) * (1.0 / 128.0));
@@ -1097,8 +1099,10 @@ void k_inkling_dflash_swa_attn_wmma(
     float* __restrict__ part_o,
     float2* __restrict__ part_ml,
     int swa_len,
+    const int32_t* __restrict__ d_swa_len_opt,
     int M,
-    int kv_per_split
+    int kv_per_split,
+    int fixed_n_splits
 ) {
     const int kv_h     = int(blockIdx.x);
     const int split_id = int(blockIdx.y);
@@ -1109,10 +1113,14 @@ void k_inkling_dflash_swa_attn_wmma(
     const int lane16  = lane & 15;
     const int lane_hi = lane >> 4;
 
+    const int eff_swa_len = (d_swa_len_opt != nullptr) ? *d_swa_len_opt : swa_len;
     const int total_q  = DF_GQA_RATIO * M;
-    const int total_kv = swa_len + M;
-    const int kv_begin = SPLIT_K ? (split_id * kv_per_split) : 0;
-    const int kv_end   = SPLIT_K ? min(total_kv, kv_begin + kv_per_split) : total_kv;
+    const int total_kv = eff_swa_len + M;
+    const int eff_kv_per_split = (SPLIT_K && d_swa_len_opt != nullptr)
+        ? ((((total_kv + fixed_n_splits - 1) / fixed_n_splits) + 31) & ~31)
+        : kv_per_split;
+    const int kv_begin = SPLIT_K ? (split_id * eff_kv_per_split) : 0;
+    const int kv_end   = SPLIT_K ? min(total_kv, kv_begin + eff_kv_per_split) : total_kv;
 
     __shared__ alignas(16) _Float16 s_kv[32][136];
     __shared__ alignas(16) _Float16 s_probs[2][16][40];
@@ -1156,7 +1164,7 @@ void k_inkling_dflash_swa_attn_wmma(
     }
 
     for (int kv_start = kv_begin; kv_start < kv_end; kv_start += 32) {
-        load_dflash_kv_tile_128<KV_F16>(k_ring, k_noise, kv_h, swa_len, kv_start, kv_end, s_kv);
+        load_dflash_kv_tile_128<KV_F16>(k_ring, k_noise, kv_h, eff_swa_len, kv_start, kv_end, s_kv);
         __syncthreads();
 
         Float8 s0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1197,7 +1205,7 @@ void k_inkling_dflash_swa_attn_wmma(
         }
         __syncthreads();
 
-        load_dflash_kv_tile_128<KV_F16>(v_ring, v_noise, kv_h, swa_len, kv_start, kv_end, s_kv);
+        load_dflash_kv_tile_128<KV_F16>(v_ring, v_noise, kv_h, eff_swa_len, kv_start, kv_end, s_kv);
         __syncthreads();
 
         const Half16 p0_frag = load_half16_lds(&s_probs[wave][lane16][0]);
@@ -2005,6 +2013,7 @@ void k_inkling_dflash_selector_transitions_multi(
     int succ_type,
     size_t succ_row_bytes,
     uint32_t anchor_token,
+    const uint32_t* __restrict__ d_anchor_opt,
     float post_softcap,
     float* __restrict__ transitions_out,
     int vocab_size,
@@ -2038,7 +2047,8 @@ void k_inkling_dflash_selector_transitions_multi(
 
     if (pos_idx == 0) {
         if (wave == 0) {
-            const uint32_t pid = (anchor_token < max_id) ? anchor_token : max_id;
+            const uint32_t eff_anchor = (d_anchor_opt != nullptr) ? *d_anchor_opt : anchor_token;
+            const uint32_t pid = (eff_anchor < max_id) ? eff_anchor : max_id;
             dequant_row_rank256_wave32(pred_raw, pred_type, pred_row_bytes, pid, lane, s_pred[0], s_gate);
         }
     } else {
@@ -2495,24 +2505,24 @@ int inkling_dflash_qk_rope_and_cache(
             hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<true, true>),
                 dim3(n_active, grid_h), dim3(DF_HEAD_DIM), 0, st,
                 q_in, k_in, v_in, q_norm_w, k_norm_w, pos_opt, q_out, k_out, k_ring, v_ring,
-                t_start, n_active, base_pos, ring_write_pos, ring_cap, rope_theta, eps, has_q);
+                t_start, n_active, base_pos, nullptr, ring_write_pos, ring_cap, rope_theta, eps, has_q);
         } else {
             hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<true, false>),
                 dim3(n_active, grid_h), dim3(DF_HEAD_DIM), 0, st,
                 q_in, k_in, v_in, q_norm_w, k_norm_w, pos_opt, q_out, k_out, k_ring, v_ring,
-                t_start, n_active, base_pos, ring_write_pos, ring_cap, rope_theta, eps, has_q);
+                t_start, n_active, base_pos, nullptr, ring_write_pos, ring_cap, rope_theta, eps, has_q);
         }
     } else {
         if (is_10k) {
             hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<false, true>),
                 dim3(n_active, grid_h), dim3(DF_HEAD_DIM), 0, st,
                 q_in, k_in, v_in, q_norm_w, k_norm_w, pos_opt, q_out, k_out, k_ring, v_ring,
-                t_start, n_active, base_pos, ring_write_pos, ring_cap, rope_theta, eps, has_q);
+                t_start, n_active, base_pos, nullptr, ring_write_pos, ring_cap, rope_theta, eps, has_q);
         } else {
             hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<false, false>),
                 dim3(n_active, grid_h), dim3(DF_HEAD_DIM), 0, st,
                 q_in, k_in, v_in, q_norm_w, k_norm_w, pos_opt, q_out, k_out, k_ring, v_ring,
-                t_start, n_active, base_pos, ring_write_pos, ring_cap, rope_theta, eps, has_q);
+                t_start, n_active, base_pos, nullptr, ring_write_pos, ring_cap, rope_theta, eps, has_q);
         }
     }
     return static_cast<int>(hipGetLastError());
@@ -2551,12 +2561,12 @@ int inkling_dflash_swa_attn(
             hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<true, false>),
                 dim3(DF_KV_HEADS, 1), dim3(64), 0, st,
                 q_rot, k_ring, v_ring, k_noise, v_noise, attn_out, nullptr, nullptr,
-                swa_len, M, total_kv);
+                swa_len, nullptr, M, total_kv, 1);
         } else {
             hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<false, false>),
                 dim3(DF_KV_HEADS, 1), dim3(64), 0, st,
                 q_rot, k_ring, v_ring, k_noise, v_noise, attn_out, nullptr, nullptr,
-                swa_len, M, total_kv);
+                swa_len, nullptr, M, total_kv, 1);
         }
         return static_cast<int>(hipGetLastError());
     }
@@ -2571,12 +2581,12 @@ int inkling_dflash_swa_attn(
         hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<true, true>),
             dim3(DF_KV_HEADS, actual_splits), dim3(64), 0, st,
             q_rot, k_ring, v_ring, k_noise, v_noise, nullptr, part_o, part_ml,
-            swa_len, M, kv_per_split);
+            swa_len, nullptr, M, kv_per_split, actual_splits);
     } else {
         hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<false, true>),
             dim3(DF_KV_HEADS, actual_splits), dim3(64), 0, st,
             q_rot, k_ring, v_ring, k_noise, v_noise, nullptr, part_o, part_ml,
-            swa_len, M, kv_per_split);
+            swa_len, nullptr, M, kv_per_split, actual_splits);
     }
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return static_cast<int>(err);
@@ -2663,7 +2673,153 @@ int inkling_dflash_selector_transitions(
         gate, top16_ids, top16_vals,
         static_cast<const uint8_t*>(selector_pred), pred_type, pred_rb,
         static_cast<const uint8_t*>(selector_succ), succ_type, succ_rb,
-        anchor_token, post_softcap, transitions_out, vocab_size, gate_has_row0);
+        anchor_token, nullptr, post_softcap, transitions_out, vocab_size, gate_has_row0);
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_dflash_qk_rope_and_cache_graph(
+    const float* q_in,
+    const float* k_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    float* q_out,
+    float* k_out,
+    int kv_is_f16,
+    int n_tokens,
+    const int32_t* d_base_pos,
+    float rope_theta,
+    float eps,
+    inkling_stream_t stream
+) {
+    if (n_tokens <= 0 || !q_in || !k_in || !q_norm_w || !k_norm_w || !q_out || !k_out ||
+        !d_base_pos || rope_theta <= 0.0f) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const int grid_h  = DF_Q_HEADS + DF_KV_HEADS;
+    hipStream_t st    = reinterpret_cast<hipStream_t>(stream);
+    const bool is_10k = (rope_theta == 10000.0f);
+    if (kv_is_f16) {
+        if (is_10k) {
+            hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<true, true>),
+                dim3(n_tokens, grid_h), dim3(DF_HEAD_DIM), 0, st,
+                q_in, k_in, nullptr, q_norm_w, k_norm_w, nullptr, q_out, k_out, nullptr, nullptr,
+                0, n_tokens, 0, d_base_pos, 0, INKLING_DFLASH_SWA_WINDOW, rope_theta, eps, true);
+        } else {
+            hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<true, false>),
+                dim3(n_tokens, grid_h), dim3(DF_HEAD_DIM), 0, st,
+                q_in, k_in, nullptr, q_norm_w, k_norm_w, nullptr, q_out, k_out, nullptr, nullptr,
+                0, n_tokens, 0, d_base_pos, 0, INKLING_DFLASH_SWA_WINDOW, rope_theta, eps, true);
+        }
+    } else {
+        if (is_10k) {
+            hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<false, true>),
+                dim3(n_tokens, grid_h), dim3(DF_HEAD_DIM), 0, st,
+                q_in, k_in, nullptr, q_norm_w, k_norm_w, nullptr, q_out, k_out, nullptr, nullptr,
+                0, n_tokens, 0, d_base_pos, 0, INKLING_DFLASH_SWA_WINDOW, rope_theta, eps, true);
+        } else {
+            hipLaunchKernelGGL((k_inkling_dflash_qk_rope_and_cache<false, false>),
+                dim3(n_tokens, grid_h), dim3(DF_HEAD_DIM), 0, st,
+                q_in, k_in, nullptr, q_norm_w, k_norm_w, nullptr, q_out, k_out, nullptr, nullptr,
+                0, n_tokens, 0, d_base_pos, 0, INKLING_DFLASH_SWA_WINDOW, rope_theta, eps, true);
+        }
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_dflash_swa_attn_graph(
+    const float* q_rot,
+    const void* k_ring,
+    const void* v_ring,
+    const float* k_noise,
+    const float* v_noise,
+    float* attn_out,
+    void* workspace,
+    size_t workspace_bytes,
+    int kv_is_f16,
+    const int32_t* d_swa_len,
+    int M,
+    int fixed_n_splits,
+    inkling_stream_t stream
+) {
+    if (M <= 0 || M > DF_MAX_M || fixed_n_splits <= 0 || fixed_n_splits > DF_MAX_SPLITS ||
+        !q_rot || !k_ring || !v_ring || !k_noise || !v_noise || !attn_out || !d_swa_len) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    if (fixed_n_splits == 1) {
+        if (kv_is_f16) {
+            hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<true, false>),
+                dim3(DF_KV_HEADS, 1), dim3(64), 0, st,
+                q_rot, k_ring, v_ring, k_noise, v_noise, attn_out, nullptr, nullptr,
+                0, d_swa_len, M, 0, 1);
+        } else {
+            hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<false, false>),
+                dim3(DF_KV_HEADS, 1), dim3(64), 0, st,
+                q_rot, k_ring, v_ring, k_noise, v_noise, attn_out, nullptr, nullptr,
+                0, d_swa_len, M, 0, 1);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const size_t req_ws = inkling_dflash_swa_workspace_bytes(M, DF_Q_HEADS, DF_HEAD_DIM);
+    if (!workspace || workspace_bytes < req_ws) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const size_t part_o_bytes = align_up_256(size_t(fixed_n_splits) * M * DF_Q_HEADS * DF_HEAD_DIM * sizeof(float));
+    float*  part_o  = static_cast<float*>(workspace);
+    float2* part_ml = reinterpret_cast<float2*>(static_cast<uint8_t*>(workspace) + part_o_bytes);
+
+    if (kv_is_f16) {
+        hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<true, true>),
+            dim3(DF_KV_HEADS, fixed_n_splits), dim3(64), 0, st,
+            q_rot, k_ring, v_ring, k_noise, v_noise, nullptr, part_o, part_ml,
+            0, d_swa_len, M, 0, fixed_n_splits);
+    } else {
+        hipLaunchKernelGGL((k_inkling_dflash_swa_attn_wmma<false, true>),
+            dim3(DF_KV_HEADS, fixed_n_splits), dim3(64), 0, st,
+            q_rot, k_ring, v_ring, k_noise, v_noise, nullptr, part_o, part_ml,
+            0, d_swa_len, M, 0, fixed_n_splits);
+    }
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return static_cast<int>(err);
+
+    hipLaunchKernelGGL(k_inkling_dflash_swa_splitk_reduce,
+        dim3(DF_Q_HEADS, M), dim3(DF_HEAD_DIM), 0, st,
+        part_o, part_ml, attn_out, M, fixed_n_splits);
+    return static_cast<int>(hipGetLastError());
+}
+
+int inkling_dflash_selector_transitions_graph(
+    const float* gate,
+    const uint32_t* top16_ids,
+    const float* top16_vals,
+    const void* selector_pred,
+    int pred_type,
+    const void* selector_succ,
+    int succ_type,
+    const uint32_t* d_anchor_token,
+    float post_softcap,
+    float* transitions_out,
+    int n_draft,
+    int vocab_size,
+    int gate_has_row0,
+    inkling_stream_t stream
+) {
+    if (n_draft == 0) return 0;
+    if (n_draft < 0 || vocab_size <= 0 || !gate || !top16_ids || !top16_vals ||
+        !selector_pred || !selector_succ || !transitions_out || !d_anchor_token) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const size_t pred_rb = df_row_bytes(pred_type, SEL_RANK);
+    const size_t succ_rb = df_row_bytes(succ_type, SEL_RANK);
+    if (pred_rb == 0 || succ_rb == 0) return static_cast<int>(hipErrorInvalidValue);
+
+    hipLaunchKernelGGL(k_inkling_dflash_selector_transitions_multi,
+        dim3(n_draft), dim3(256), 0, reinterpret_cast<hipStream_t>(stream),
+        gate, top16_ids, top16_vals,
+        static_cast<const uint8_t*>(selector_pred), pred_type, pred_rb,
+        static_cast<const uint8_t*>(selector_succ), succ_type, succ_rb,
+        0u, d_anchor_token, post_softcap, transitions_out, vocab_size, gate_has_row0);
     return static_cast<int>(hipGetLastError());
 }
 

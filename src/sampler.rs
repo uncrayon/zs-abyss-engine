@@ -464,6 +464,145 @@ pub fn sample_token_from_logits(
     }
 }
 
+pub const GPU_TOP256_CAP: usize = 256;
+pub const GPU_TOP256_SPLITS: usize = 32;
+pub const GPU_TOP256_ROW_WORDS: usize = 4 + 2 * GPU_TOP256_CAP;
+
+/// Returns `(temp, thresh_delta)` parameters for the HIP-Graph-safe GPU Top-256 sampler kernel.
+/// Greedy or repeat-penalty rows emit `(0.0, 0.0)` so Pass 2 skips the vocab scan completely.
+#[inline]
+pub fn gpu_top256_row_params(params: &ExtendedSamplingParams) -> (f32, f32) {
+    if params.has_repeat_penalty() || params.is_greedy() || params.top_p <= 0.0 || params.top_k == 1
+    {
+        return (0.0, 0.0);
+    }
+    let temp = params.temperature;
+    let log_cut = if params.top_k == 0 && params.top_p < 0.9999 {
+        -9.210_34f32 // 1e-4 of peak probability
+    } else {
+        -13.815_5f32 // 1e-6 of peak probability (matches CPU fast_cutoff)
+    };
+    (temp, log_cut * temp)
+}
+
+/// Exact zero-allocation host completion for one row of `*_logits_sample_top256_batched`.
+///
+/// Returns `Some(token_id)` if and only if the captured `<= 256` GPU candidates are mathematically
+/// guaranteed to produce the exact same distribution as scanning the full vocabulary.
+/// Returns `None` WITHOUT advancing `rng` when an exact full-row D2H fallback is needed
+/// (e.g., active `repeat_penalty`, `cand_count > 256`, `top_k > cand_count`, or `cand_mass < top_p`).
+pub fn sample_from_gpu_top256_row(
+    packed_row: &[u32],
+    params: &ExtendedSamplingParams,
+    rng: &mut PhiloxRng,
+) -> Option<u32> {
+    if packed_row.len() < GPU_TOP256_ROW_WORDS || params.has_repeat_penalty() {
+        return None;
+    }
+    let max_logit = f32::from_bits(packed_row[0]);
+    let argmax_id = packed_row[1];
+    if params.is_greedy() || params.top_p <= 0.0 || params.top_k == 1 {
+        return Some(argmax_id);
+    }
+    let sum_exp = f32::from_bits(packed_row[2]);
+    let cand_count = packed_row[3] as usize;
+    if cand_count == 0
+        || cand_count > GPU_TOP256_CAP
+        || !max_logit.is_finite()
+        || !sum_exp.is_finite()
+        || sum_exp <= 0.0
+    {
+        return None;
+    }
+
+    let mut cands = [(0u32, 0.0f32); GPU_TOP256_CAP];
+    let ids = &packed_row[4..4 + GPU_TOP256_CAP];
+    let vals = &packed_row[4 + GPU_TOP256_CAP..GPU_TOP256_ROW_WORDS];
+    for i in 0..cand_count {
+        cands[i] = (ids[i], f32::from_bits(vals[i]));
+    }
+    let slice = &mut cands[..cand_count];
+    slice.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let inv_temp = 1.0 / params.temperature;
+    let active: &mut [(u32, f32)] = if params.top_k > 0 {
+        let k = params.top_k as usize;
+        if cand_count < k {
+            return None;
+        }
+        let top_slice = &mut slice[..k];
+        let top_max = top_slice[0].1;
+        let mut sum_k = 0.0f64;
+        for item in top_slice.iter_mut() {
+            let scaled = (item.1 - top_max) * inv_temp;
+            let w = if scaled > -80.0 { scaled.exp() } else { 0.0 };
+            sum_k += w as f64;
+            item.1 = w;
+        }
+        let inv_z = (1.0 / sum_k.max(1e-30)) as f32;
+        for item in top_slice.iter_mut() {
+            item.1 *= inv_z;
+        }
+        top_slice
+    } else {
+        let inv_z = (1.0f64 / (sum_exp as f64).max(1e-30)) as f32;
+        let mut cand_mass = 0.0f32;
+        for item in slice.iter_mut() {
+            let scaled = (item.1 - max_logit) * inv_temp;
+            let p = scaled.exp() * inv_z;
+            item.1 = p;
+            cand_mass += p;
+        }
+        let effective_top_p = if params.top_p >= 0.9999 {
+            0.9999f32
+        } else {
+            params.top_p
+        };
+        if cand_mass < effective_top_p {
+            return None;
+        }
+        slice.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        slice
+    };
+
+    let mut cum_prob = 0.0f32;
+    let keep_len = if params.top_p >= 0.9999 {
+        for &(_, p) in active.iter() {
+            cum_prob += p;
+        }
+        active.len()
+    } else {
+        let mut klen = 0usize;
+        for &(_, p) in active.iter() {
+            cum_prob += p;
+            klen += 1;
+            if cum_prob >= params.top_p {
+                break;
+            }
+        }
+        klen.max(1)
+    };
+
+    let kept = &mut active[..keep_len];
+    if kept.len() == 1 {
+        return Some(kept[0].0);
+    }
+    let norm = 1.0 / cum_prob.max(1e-12);
+    let r = rng.next_f32();
+    let mut cdf = 0.0f32;
+    for &(id, p) in kept.iter() {
+        cdf += p * norm;
+        if r <= cdf {
+            return Some(id);
+        }
+    }
+    Some(kept.last().unwrap().0)
+}
+
 #[derive(Debug, Clone)]
 pub struct DraftTreeNode {
     pub node_idx: usize,
@@ -977,5 +1116,130 @@ mod tests {
         let mut rng = PhiloxRng::new(7);
         let tok = sample_token_from_logits(&mut logits, &params, &[], &mut rng);
         assert!(matches!(tok, 42 | 100 | 200 | 300));
+    }
+
+    #[test]
+    fn test_gpu_top256_sampler_exact_equivalence_and_fallbacks() {
+        fn simulate_gpu_pack(logits: &[f32], params: &ExtendedSamplingParams) -> [u32; GPU_TOP256_ROW_WORDS] {
+            let mut out = [0u32; GPU_TOP256_ROW_WORDS];
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_id = 0u32;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_id = i as u32;
+                }
+            }
+            out[0] = best_v.to_bits();
+            out[1] = best_id;
+            let (temp, thresh_delta) = gpu_top256_row_params(params);
+            if temp <= 1e-6 || !best_v.is_finite() {
+                return out;
+            }
+            let inv_t = 1.0 / temp;
+            let cutoff = best_v + thresh_delta;
+            let mut sum_exp = 0.0f32;
+            let mut count = 0u32;
+            for (i, &v) in logits.iter().enumerate() {
+                let scaled = (v - best_v) * inv_t;
+                if scaled > -20.0 {
+                    sum_exp += scaled.exp();
+                    if v >= cutoff {
+                        if (count as usize) < GPU_TOP256_CAP {
+                            out[4 + count as usize] = i as u32;
+                            out[4 + GPU_TOP256_CAP + count as usize] = v.to_bits();
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            out[2] = sum_exp.to_bits();
+            out[3] = count;
+            out
+        }
+
+        // 1. Realistic peaked distribution across greedy, T=0.7/top_p=0.95, top_p=1.0, top_k=4
+        let mut logits = vec![-12.0f32; 4096];
+        for i in 0..4096 {
+            logits[i] = -8.0 - ((i % 53) as f32) * 0.25;
+        }
+        logits[17] = 14.5;
+        logits[99] = 14.1;
+        logits[512] = 13.7;
+        logits[1024] = 13.2;
+        logits[2048] = 12.6;
+        logits[3000] = 11.8;
+
+        let configs = [
+            ExtendedSamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                ..Default::default()
+            },
+            ExtendedSamplingParams {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 0,
+                ..Default::default()
+            },
+            ExtendedSamplingParams {
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                ..Default::default()
+            },
+            ExtendedSamplingParams {
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 4,
+                ..Default::default()
+            },
+        ];
+        for cfg in configs {
+            let packed = simulate_gpu_pack(&logits, &cfg);
+            for seed in 1..=32u64 {
+                let mut rng_cpu = PhiloxRng::new(seed);
+                let mut rng_gpu = PhiloxRng::new(seed);
+                let mut logits_copy = logits.clone();
+                let tok_cpu = sample_token_from_logits(&mut logits_copy, &cfg, &[], &mut rng_cpu);
+                let tok_gpu = sample_from_gpu_top256_row(&packed, &cfg, &mut rng_gpu)
+                    .expect("expected exact fast path hit");
+                assert_eq!(tok_cpu, tok_gpu, "mismatch for cfg={:?} seed={}", cfg, seed);
+                assert_eq!(rng_cpu.next_u64(), rng_gpu.next_u64(), "RNG drift!");
+            }
+        }
+
+        // 2. Flat 500-token tie distribution (>256 overflow) must return None WITHOUT advancing RNG!
+        let mut flat = vec![-20.0f32; 1024];
+        for v in flat.iter_mut().take(500) {
+            *v = 5.0;
+        }
+        let cfg_flat = ExtendedSamplingParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            ..Default::default()
+        };
+        let packed_flat = simulate_gpu_pack(&flat, &cfg_flat);
+        assert!(packed_flat[3] > GPU_TOP256_CAP as u32);
+        let mut rng_before = PhiloxRng::new(99);
+        let expected_next = rng_before.clone().next_u64();
+        assert!(sample_from_gpu_top256_row(&packed_flat, &cfg_flat, &mut rng_before).is_none());
+        assert_eq!(rng_before.next_u64(), expected_next);
+
+        // 3. Repeat penalty active must return None WITHOUT advancing RNG!
+        let cfg_rep = ExtendedSamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            repeat_penalty: 1.15,
+            repeat_last_n: 64,
+            ..Default::default()
+        };
+        let packed_rep = simulate_gpu_pack(&logits, &cfg_rep);
+        let mut rng_rep = PhiloxRng::new(123);
+        let expected_rep = rng_rep.clone().next_u64();
+        assert!(sample_from_gpu_top256_row(&packed_rep, &cfg_rep, &mut rng_rep).is_none());
+        assert_eq!(rng_rep.next_u64(), expected_rep);
     }
 }

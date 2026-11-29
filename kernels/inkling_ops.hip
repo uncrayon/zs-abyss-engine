@@ -4076,3 +4076,173 @@ int inkling_flash_attn_batched(
 }
 
 } // extern "C"
+
+namespace {
+
+__global__ __launch_bounds__(256, 2)
+void k_inkling_sample_top256_pass1(
+    const float* __restrict__ d_logits,
+    float* __restrict__ d_part_max,
+    uint32_t* __restrict__ d_part_argmax,
+    uint32_t* __restrict__ d_out_packed,
+    int V
+) {
+    const int split = int(blockIdx.x);
+    const int row   = int(blockIdx.y);
+    const int tid   = int(threadIdx.x);
+
+    const float* logits = d_logits + size_t(row) * size_t(V);
+    const int stride = INKLING_SAMPLE_TOP256_SPLITS * 256;
+
+    float best_v = -INFINITY;
+    uint32_t best_id = 0xFFFFFFFFu;
+    for (int i = split * 256 + tid; i < V; i += stride) {
+        const float v = logits[i];
+        if (v > best_v || (v == best_v && uint32_t(i) < best_id)) {
+            best_v = v;
+            best_id = uint32_t(i);
+        }
+    }
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_id[256];
+    s_val[tid] = best_v;
+    s_id[tid]  = best_id;
+    __syncthreads();
+
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float ov = s_val[tid + off];
+            const uint32_t oid = s_id[tid + off];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oid < s_id[tid])) {
+                s_val[tid] = ov;
+                s_id[tid]  = oid;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        d_part_max[row * INKLING_SAMPLE_TOP256_SPLITS + split]    = s_val[0];
+        d_part_argmax[row * INKLING_SAMPLE_TOP256_SPLITS + split] = s_id[0];
+        if (split == 0) {
+            uint32_t* row_out = d_out_packed + size_t(row) * INKLING_SAMPLE_TOP256_ROW_WORDS;
+            reinterpret_cast<float*>(row_out)[2] = 0.0f;
+            row_out[3] = 0u;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_inkling_sample_top256_pass2(
+    const float* __restrict__ d_logits,
+    const float* __restrict__ d_sample_params,
+    const float* __restrict__ d_part_max,
+    const uint32_t* __restrict__ d_part_argmax,
+    uint32_t* __restrict__ d_out_packed,
+    int V
+) {
+    const int split = int(blockIdx.x);
+    const int row   = int(blockIdx.y);
+    const int tid   = int(threadIdx.x);
+
+    __shared__ float s_val[256];
+    __shared__ uint32_t s_id[32];
+    if (tid < INKLING_SAMPLE_TOP256_SPLITS) {
+        s_val[tid] = d_part_max[row * INKLING_SAMPLE_TOP256_SPLITS + tid];
+        s_id[tid]  = d_part_argmax[row * INKLING_SAMPLE_TOP256_SPLITS + tid];
+    }
+    __syncthreads();
+
+    for (int off = 16; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float ov = s_val[tid + off];
+            const uint32_t oid = s_id[tid + off];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oid < s_id[tid])) {
+                s_val[tid] = ov;
+                s_id[tid]  = oid;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float g_max = s_val[0];
+    const uint32_t g_argmax = (s_id[0] == 0xFFFFFFFFu) ? 0u : s_id[0];
+    uint32_t* row_out = d_out_packed + size_t(row) * INKLING_SAMPLE_TOP256_ROW_WORDS;
+    if (split == 0 && tid == 0) {
+        reinterpret_cast<float*>(row_out)[0] = g_max;
+        row_out[1] = g_argmax;
+    }
+
+    const float temp = d_sample_params[row * 2 + 0];
+    if (!(temp > 1e-6f) || !isfinite(g_max)) {
+        return;
+    }
+
+    const float inv_temp = 1.0f / temp;
+    const float cutoff   = g_max + d_sample_params[row * 2 + 1];
+    const float* logits  = d_logits + size_t(row) * size_t(V);
+    uint32_t* cand_ids   = row_out + 4;
+    float* cand_vals     = reinterpret_cast<float*>(row_out + 4 + INKLING_SAMPLE_TOP256_CAP);
+
+    float local_sum = 0.0f;
+    const int stride = INKLING_SAMPLE_TOP256_SPLITS * 256;
+    for (int i = split * 256 + tid; i < V; i += stride) {
+        const float v = logits[i];
+        const float scaled = (v - g_max) * inv_temp;
+        if (scaled > -20.0f) {
+            local_sum += expf(scaled);
+            if (v >= cutoff) {
+                if (*reinterpret_cast<const volatile uint32_t*>(row_out + 3) <= uint32_t(INKLING_SAMPLE_TOP256_CAP)) {
+                    const uint32_t pos = atomicAdd(row_out + 3, 1u);
+                    if (pos < uint32_t(INKLING_SAMPLE_TOP256_CAP)) {
+                        cand_ids[pos]  = uint32_t(i);
+                        cand_vals[pos] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    s_val[tid] = local_sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_val[tid] += s_val[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && s_val[0] > 0.0f) {
+        atomicAdd(reinterpret_cast<float*>(row_out + 2), s_val[0]);
+    }
+}
+
+} // anonymous namespace
+
+extern "C" {
+
+int inkling_logits_sample_top256_batched(
+    const float* d_logits,
+    const float* d_sample_params,
+    float* d_part_max,
+    uint32_t* d_part_argmax,
+    uint32_t* d_out_packed,
+    int B,
+    int V,
+    inkling_stream_t stream
+) {
+    if (!d_logits || !d_sample_params || !d_part_max || !d_part_argmax || !d_out_packed ||
+        B <= 0 || B > 8 || V <= 0) {
+        return -1;
+    }
+    auto st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 grid(INKLING_SAMPLE_TOP256_SPLITS, B);
+    hipLaunchKernelGGL(k_inkling_sample_top256_pass1, grid, dim3(256), 0, st,
+        d_logits, d_part_max, d_part_argmax, d_out_packed, V);
+    hipLaunchKernelGGL(k_inkling_sample_top256_pass2, grid, dim3(256), 0, st,
+        d_logits, d_sample_params, d_part_max, d_part_argmax, d_out_packed, V);
+    return (hipGetLastError() == hipSuccess) ? 0 : -2;
+}
+
+} // extern "C"

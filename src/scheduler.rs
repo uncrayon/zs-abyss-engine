@@ -110,10 +110,68 @@ pub struct BatchedDecodeStepResult {
     pub target_ms: f64,
 }
 
+/// Output of the final chunk of paged prefill (`want_logits == true`).
+pub enum PrefillOutput {
+    /// Fast fused GPU greedy argmax token (`4` bytes D2H, zero CPU vocab scan).
+    GreedyToken(u32),
+    /// Full `[vocab]` FP32 logits for general temperature/top-p/top-k/repeat-penalty sampling.
+    FullLogits(Vec<f32>),
+}
+
+/// Per-sequence input descriptor for a `B = 2` batched `DFlash2` speculative step
+/// (`2` sequences x `M <= 4` = `<= 8` total tokens verified in ONE target forward pass).
+#[derive(Debug, Clone)]
+pub struct B2SpecItem<'a> {
+    pub slot_id: usize,
+    pub draft_slot: usize,
+    pub anchor_token: u32,
+    pub anchor_pos: usize,
+    pub block_table: &'a [u32],
+    pub sampling: ExtendedSamplingParams,
+    /// Upper bound on total verified tokens for this sequence (`1..=4`).
+    pub max_draft_len: usize,
+}
+
+/// Output of a `B = 2` batched `DFlash2` speculative decode step.
+#[derive(Debug, Clone, Default)]
+pub struct B2SpecStepResult {
+    pub seqs: [B1SpecStepResult; 2],
+}
+
+/// Per-sequence segment for `prefill_packed_paged` (packs `K = 2..=8` prefilling sequences
+/// into ONE shared MoE/GEMM/HC/AttnRes forward pass).
+#[derive(Debug, Clone)]
+pub struct PackedPrefillItem<'a> {
+    pub slot_id: usize,
+    pub tokens: &'a [u32],
+    pub start_pos: usize,
+    pub block_table: &'a [u32],
+    pub want_logits: bool,
+    pub fast_gpu_greedy: bool,
+    /// Optional DFlash2 drafter slot (`Some(0)` or `Some(1)`) to capture & inject features into.
+    pub draft_slot: Option<usize>,
+}
+
 /// Engine-agnostic GPU backend trait implemented by `InklingEngine` (Phase 1) and
 /// `FlashNextEngine` (Phase 2). All methods run exclusively on the single GPU scheduler thread.
 pub trait ContinuousBatchBackend: Send + 'static {
     fn metadata(&self) -> BackendMetadata;
+
+    /// Returns the backend's preferred maximum single-sequence prefill chunk size (e.g. `1024`)
+    /// used automatically when no other sequence is actively decoding. Returning `0` keeps
+    /// `SchedulerConfig::prefill_chunk_tokens`.
+    fn max_prefill_chunk(&self) -> usize {
+        0
+    }
+
+    /// Number of independent GPU DFlash2 SWA ring slots supported concurrently (`0`, `1`, or `2`).
+    fn drafter_num_slots(&self) -> usize {
+        if self.metadata().supports_dflash2 {
+            1
+        } else {
+            0
+        }
+    }
 
     /// Returns a thread-safe prompt encoder closure so HTTP worker threads tokenize in parallel
     /// off the GPU critical path (return `None` to fall back to `encode_text` on the GPU thread).
@@ -140,20 +198,28 @@ pub trait ContinuousBatchBackend: Send + 'static {
     fn reset_slot(&mut self, slot_id: usize) -> Result<(), String>;
 
     /// Captures a compact Host-RAM recurrent checkpoint for `slot_id` at exact page-aligned `pos_tokens`.
-    fn snapshot_slot(&self, slot_id: usize, pos_tokens: usize) -> Result<Vec<u8>, String>;
+    fn snapshot_slot(&mut self, slot_id: usize, pos_tokens: usize) -> Result<Vec<u8>, String>;
 
     /// Restores a previously captured Host-RAM recurrent checkpoint into `slot_id`.
     fn restore_slot(&mut self, slot_id: usize, data: &[u8]) -> Result<(), String>;
 
-    /// Invalidates/resets the single-sequence `B = 1` DFlash2 drafter (called when entering `B > 1`
-    /// or switching the active `B = 1` sequence).
+    /// Invalidates/resets all DFlash2 drafter slots.
     fn invalidate_drafter(&mut self) {}
+
+    /// Invalidates/resets one specific DFlash2 drafter slot (`0` or `1`).
+    fn invalidate_drafter_slot(&mut self, draft_slot: usize) {
+        if draft_slot == 0 {
+            self.invalidate_drafter();
+        }
+    }
 
     /// Runs one chunk of single-sequence paged prefill into `slot_id`.
     ///
     /// - Writes Full/QSA KV into physical pages referenced by `block_table`.
-    /// - When `want_logits` is `true`, returns the `[vocab]` FP32 logits for the final token in `tokens`.
-    /// - When `capture_draft_features` is `true`, feeds trailing hidden states to DFlash2.
+    /// - When `want_logits` is `true`, returns either `PrefillOutput::GreedyToken` (when
+    ///   `fast_gpu_greedy` is `true`) or `PrefillOutput::FullLogits` for the final token in `tokens`.
+    /// - When `capture_draft_features` is `true`, feeds trailing hidden states to DFlash2 slot `0`.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_chunk_paged(
         &mut self,
         slot_id: usize,
@@ -161,10 +227,55 @@ pub trait ContinuousBatchBackend: Send + 'static {
         start_pos: usize,
         block_table: &[u32],
         want_logits: bool,
+        fast_gpu_greedy: bool,
         capture_draft_features: bool,
-    ) -> Result<Option<Vec<f32>>, String>;
+    ) -> Result<Option<PrefillOutput>, String>;
 
-    /// Zero-regression `B = 1` + `DFlash2` (`M <= 8`) speculative decode step over Paged KV.
+    /// Single-sequence paged prefill targeting an explicit optional DFlash2 drafter slot (`0` or `1`).
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk_paged_with_draft_slot(
+        &mut self,
+        slot_id: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        want_logits: bool,
+        fast_gpu_greedy: bool,
+        draft_slot: Option<usize>,
+    ) -> Result<Option<PrefillOutput>, String> {
+        self.prefill_chunk_paged(
+            slot_id,
+            tokens,
+            start_pos,
+            block_table,
+            want_logits,
+            fast_gpu_greedy,
+            draft_slot == Some(0),
+        )
+    }
+
+    /// Packs `K = 2..=8` prefilling sequences into ONE shared MoE/GEMM/HC/AttnRes forward pass.
+    /// Default fallback loops `prefill_chunk_paged_with_draft_slot` sequentially.
+    fn prefill_packed_paged(
+        &mut self,
+        segments: &[PackedPrefillItem<'_>],
+    ) -> Result<Vec<Option<PrefillOutput>>, String> {
+        let mut outs = Vec::with_capacity(segments.len());
+        for seg in segments {
+            outs.push(self.prefill_chunk_paged_with_draft_slot(
+                seg.slot_id,
+                seg.tokens,
+                seg.start_pos,
+                seg.block_table,
+                seg.want_logits,
+                seg.fast_gpu_greedy,
+                seg.draft_slot,
+            )?);
+        }
+        Ok(outs)
+    }
+
+    /// Zero-regression `B = 1` + `DFlash2` (`M <= 8`) speculative decode step over Paged KV (slot 0).
     fn step_b1_speculative_paged(
         &mut self,
         slot_id: usize,
@@ -175,6 +286,89 @@ pub trait ContinuousBatchBackend: Send + 'static {
         recent_tokens: &[u32],
         rng: &mut PhiloxRng,
     ) -> Result<B1SpecStepResult, String>;
+
+    /// `B = 1` + `DFlash2` (`M <= 8`) speculative decode step using an explicit drafter slot (`0` or `1`).
+    #[allow(clippy::too_many_arguments)]
+    fn step_b1_speculative_paged_slot(
+        &mut self,
+        slot_id: usize,
+        draft_slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        recent_tokens: &[u32],
+        rng: &mut PhiloxRng,
+    ) -> Result<B1SpecStepResult, String> {
+        if draft_slot == 0 {
+            self.step_b1_speculative_paged(
+                slot_id,
+                anchor_token,
+                anchor_pos,
+                block_table,
+                sampling,
+                recent_tokens,
+                rng,
+            )
+        } else {
+            let dec = self.step_b1_decode_paged(
+                slot_id,
+                anchor_token,
+                anchor_pos,
+                block_table,
+                sampling,
+                recent_tokens,
+                rng,
+            )?;
+            Ok(B1SpecStepResult {
+                emitted_tokens: vec![dec.token],
+                target_ms: dec.target_ms,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Batched `B = 2` `DFlash2` speculative decode (`2` sequences x `M <= 4` = `<= 8` tokens
+    /// verified in ONE target forward pass). Default falls back to `step_batched_decode_paged`.
+    fn step_b2_speculative_paged(
+        &mut self,
+        items: &[B2SpecItem<'_>; 2],
+        recent_tokens: [&[u32]; 2],
+        rngs: [&mut PhiloxRng; 2],
+    ) -> Result<B2SpecStepResult, String> {
+        let dec_items = [
+            BatchedDecodeItem {
+                slot_id: items[0].slot_id,
+                token: items[0].anchor_token,
+                pos: items[0].anchor_pos,
+                block_table: items[0].block_table,
+                sampling: items[0].sampling,
+            },
+            BatchedDecodeItem {
+                slot_id: items[1].slot_id,
+                token: items[1].anchor_token,
+                pos: items[1].anchor_pos,
+                block_table: items[1].block_table,
+                sampling: items[1].sampling,
+            },
+        ];
+        let mut rng_refs = rngs;
+        let out = self.step_batched_decode_paged(&dec_items, &recent_tokens, &mut rng_refs)?;
+        Ok(B2SpecStepResult {
+            seqs: [
+                B1SpecStepResult {
+                    emitted_tokens: vec![out.tokens[0]],
+                    target_ms: out.target_ms,
+                    ..Default::default()
+                },
+                B1SpecStepResult {
+                    emitted_tokens: vec![out.tokens[1]],
+                    target_ms: out.target_ms,
+                    ..Default::default()
+                },
+            ],
+        })
+    }
 
     /// Zero-regression `B = 1` serial (`M = 1` HIP Graph) decode step over Paged KV.
     fn step_b1_decode_paged(
@@ -307,8 +501,10 @@ pub struct SchedulerMetricsSnapshot {
     pub cancelled_requests_total: u64,
     pub preemptions_total: u64,
     pub b1_fast_steps_total: u64,
+    pub b2_spec_steps_total: u64,
     pub batched_decode_steps_total: u64,
     pub prefill_chunks_total: u64,
+    pub packed_prefill_batches_total: u64,
     pub kv: KvPoolMetrics,
 }
 
@@ -701,16 +897,20 @@ struct SchedulerCore<B: ContinuousBatchBackend> {
     free_slots: Vec<usize>,
     waiting: VecDeque<ScheduledRequest>,
     running: Vec<ActiveSequence>,
-    /// Tracks which `req_id` currently owns the live `B = 1` DFlash2 drafter state.
-    drafter_owner: Option<u64>,
+    /// Tracks which `req_id` owns each live DFlash2 SWA drafter slot (`0` and `1`).
+    drafter_slots: [Option<u64>; 2],
+    b2_dflash_enabled: bool,
+    packed_prefill_enabled: bool,
     decode_ticks_since_prefill: usize,
     last_reap_at: Instant,
     completed_requests_total: u64,
     cancelled_requests_total: u64,
     preemptions_total: u64,
     b1_fast_steps_total: u64,
+    b2_spec_steps_total: u64,
     batched_decode_steps_total: u64,
     prefill_chunks_total: u64,
+    packed_prefill_batches_total: u64,
 }
 
 impl<B: ContinuousBatchBackend> SchedulerCore<B> {
@@ -727,6 +927,12 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             free_slots.push(s);
         }
         let kv_pool = RadixKvPool::new(cfg.kv_config.clone());
+        let b2_dflash_enabled = std::env::var("ABYSS_B2_DFLASH")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
+        let packed_prefill_enabled = std::env::var("ABYSS_PACKED_PREFILL")
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
         Self {
             backend,
             cfg,
@@ -736,15 +942,79 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             free_slots,
             waiting: VecDeque::new(),
             running: Vec::new(),
-            drafter_owner: None,
+            drafter_slots: [None, None],
+            b2_dflash_enabled,
+            packed_prefill_enabled,
             decode_ticks_since_prefill: 0,
             last_reap_at: Instant::now(),
             completed_requests_total: 0,
             cancelled_requests_total: 0,
             preemptions_total: 0,
             b1_fast_steps_total: 0,
+            b2_spec_steps_total: 0,
             batched_decode_steps_total: 0,
             prefill_chunks_total: 0,
+            packed_prefill_batches_total: 0,
+        }
+    }
+
+    #[inline]
+    fn max_drafter_slots(&self) -> usize {
+        let raw = self.backend.drafter_num_slots().min(2);
+        if self.b2_dflash_enabled {
+            raw
+        } else {
+            raw.min(1)
+        }
+    }
+
+    #[inline]
+    fn drafter_slot_of(&self, req_id: u64) -> Option<usize> {
+        self.drafter_slots
+            .iter()
+            .position(|&owner| owner == Some(req_id))
+    }
+
+    fn ensure_drafter_slot_for(&mut self, req_id: u64) -> Option<usize> {
+        if let Some(s) = self.drafter_slot_of(req_id) {
+            return Some(s);
+        }
+        let limit = self.max_drafter_slots();
+        for s in 0..limit {
+            if self.drafter_slots[s].is_none() {
+                self.backend.invalidate_drafter_slot(s);
+                self.drafter_slots[s] = Some(req_id);
+                return Some(s);
+            }
+        }
+        // Evict stale owner (if a req_id is no longer in `running`)
+        for s in 0..limit {
+            if let Some(old_id) = self.drafter_slots[s] {
+                if !self.running.iter().any(|r| r.req_id == old_id) {
+                    self.backend.invalidate_drafter_slot(s);
+                    self.drafter_slots[s] = Some(req_id);
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    fn release_drafter_slot_of(&mut self, req_id: u64, reset_gpu: bool) {
+        for s in 0..self.drafter_slots.len() {
+            if self.drafter_slots[s] == Some(req_id) {
+                self.drafter_slots[s] = None;
+                if reset_gpu {
+                    self.backend.invalidate_drafter_slot(s);
+                }
+            }
+        }
+    }
+
+    fn release_all_drafter_slots(&mut self) {
+        if self.drafter_slots.iter().any(|s| s.is_some()) {
+            self.drafter_slots = [None, None];
+            self.backend.invalidate_drafter();
         }
     }
 
@@ -835,8 +1105,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             SchedulerCommand::EraseCache(reply) => {
                 let stats = self.kv_pool.clear_unreferenced();
                 if self.running.is_empty() {
-                    self.drafter_owner = None;
-                    self.backend.invalidate_drafter();
+                    self.release_all_drafter_slots();
                 }
                 let _ = reply.send(stats);
                 true
@@ -846,8 +1115,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                     Err("Cannot change kv_type while requests are actively running".into())
                 } else {
                     self.kv_pool.clear_unreferenced();
-                    self.drafter_owner = None;
-                    self.backend.invalidate_drafter();
+                    self.release_all_drafter_slots();
                     self.backend.set_kv_type(kv)
                 };
                 let _ = reply.send(res);
@@ -876,10 +1144,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             let mut seq = self.running.remove(idx);
             self.kv_pool.release_sequence(&mut seq.page_table, now);
             self.free_slots.push(seq.slot_id);
-            if self.drafter_owner == Some(req_id) {
-                self.drafter_owner = None;
-                self.backend.invalidate_drafter();
-            }
+            self.release_drafter_slot_of(req_id, true);
             self.cancelled_requests_total += 1;
         }
     }
@@ -1062,16 +1327,20 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             };
             self.running.push(seq);
 
-            // If we just moved from 1 -> >1 running sequences, invalidate B=1 drafter cleanly.
-            if self.running.len() > 1 && self.drafter_owner.is_some() {
-                self.drafter_owner = None;
-                self.backend.invalidate_drafter();
+            // If we now exceed the backend's concurrent DFlash2 slot count (e.g. >2), release all drafter slots.
+            if self.running.len() > self.max_drafter_slots() {
+                self.release_all_drafter_slots();
             }
         }
     }
 
     fn step_once(&mut self) {
-        let has_prefill = self.running.iter().any(|s| s.phase == SeqPhase::Prefilling);
+        let prefill_count = self
+            .running
+            .iter()
+            .filter(|s| s.phase == SeqPhase::Prefilling)
+            .count();
+        let has_prefill = prefill_count > 0;
         let has_decode = self.running.iter().any(|s| s.phase == SeqPhase::Decoding);
 
         let do_prefill = has_prefill
@@ -1079,7 +1348,10 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                 || self.decode_ticks_since_prefill >= self.cfg.decode_ticks_per_prefill_chunk);
 
         if do_prefill {
-            if let Some(idx) = self
+            if self.packed_prefill_enabled && prefill_count >= 2 {
+                self.step_prefill_packed();
+                self.decode_ticks_since_prefill = 0;
+            } else if let Some(idx) = self
                 .running
                 .iter()
                 .position(|s| s.phase == SeqPhase::Prefilling)
@@ -1144,10 +1416,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         let mut victim = self.running.remove(vidx);
         self.kv_pool.release_sequence(&mut victim.page_table, now);
         self.free_slots.push(victim.slot_id);
-        if self.drafter_owner == Some(victim.req_id) {
-            self.drafter_owner = None;
-            self.backend.invalidate_drafter();
-        }
+        self.release_drafter_slot_of(victim.req_id, true);
         self.preemptions_total += 1;
 
         // Re-queue at the front of `waiting` with all tokens generated so far folded into its
@@ -1185,48 +1454,64 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         true
     }
 
-    fn step_prefill_chunk(&mut self, orig_idx: usize) {
-        let now = Instant::now();
-        let ram_ckpt_enabled =
-            self.backend.requires_recurrent_checkpoint() && self.kv_pool.checkpoints.max_bytes() > 0;
+    fn effective_prefill_chunk_budget(&self) -> usize {
+        // Dynamic prefill chunk sizing: keep `--prefill-chunk` (512) whenever any decoder is
+        // actively streaming tokens to protect ITL, but automatically expand to the backend's
+        // optimal full chunk (1024/2048) when no decoders are running (e.g. solo cold prefill
+        // or Hermes Parent/Subagent ingestion) for 2x better MoE arithmetic intensity!
+        let any_decoding = self.running.iter().any(|s| s.phase == SeqPhase::Decoding);
+        let backend_max_chunk = self.backend.max_prefill_chunk();
+        if any_decoding || backend_max_chunk == 0 {
+            self.cfg.prefill_chunk_tokens
+        } else {
+            self.cfg.prefill_chunk_tokens.max(backend_max_chunk)
+        }
+    }
 
-        let (start_pos, prompt_len, sys_bound, sys_saved, chunk_len, is_last_chunk, ckpt_kind_after) = {
-            let seq = &self.running[orig_idx];
-            let start_pos = seq.pos;
-            let prompt_len = seq.prompt_tokens.len();
-            let remaining = prompt_len - start_pos;
-            let mut chunk_len = remaining.min(self.cfg.prefill_chunk_tokens);
-            let mut ckpt_kind: Option<CheckpointKind> = None;
+    fn plan_prefill_segment(
+        &self,
+        idx: usize,
+        max_chunk: usize,
+        ram_ckpt_enabled: bool,
+    ) -> (usize, usize, usize, bool, Option<CheckpointKind>) {
+        let seq = &self.running[idx];
+        let start_pos = seq.pos;
+        let prompt_len = seq.prompt_tokens.len();
+        let remaining = prompt_len - start_pos;
+        let mut chunk_len = remaining.min(max_chunk);
+        let mut ckpt_kind: Option<CheckpointKind> = None;
 
-            if ram_ckpt_enabled {
-                // 1. Align to exact page-aligned SystemBoundary checkpoint if crossed.
-                if !seq.system_ckpt_saved
-                    && seq.system_boundary_pos > start_pos
-                    && seq.system_boundary_pos <= start_pos + chunk_len
-                    && seq.system_boundary_pos < prompt_len
+        if ram_ckpt_enabled {
+            // 1. Align to exact page-aligned SystemBoundary checkpoint if crossed.
+            if !seq.system_ckpt_saved
+                && seq.system_boundary_pos > start_pos
+                && seq.system_boundary_pos <= start_pos + chunk_len
+                && seq.system_boundary_pos < prompt_len
+            {
+                chunk_len = seq.system_boundary_pos - start_pos;
+                ckpt_kind = Some(CheckpointKind::SystemBoundary);
+            }
+
+            // 2. Align to periodic `16,384`-token checkpoint stride if crossed.
+            let stride = self.cfg.checkpoint_stride_tokens;
+            if stride >= KV_PAGE_SIZE {
+                let next_periodic = ((start_pos / stride) + 1) * stride;
+                if next_periodic > start_pos
+                    && next_periodic < prompt_len
+                    && next_periodic <= start_pos + chunk_len
                 {
-                    chunk_len = seq.system_boundary_pos - start_pos;
-                    ckpt_kind = Some(CheckpointKind::SystemBoundary);
-                }
-
-                // 2. Align to periodic `16,384`-token checkpoint stride if crossed.
-                let stride = self.cfg.checkpoint_stride_tokens;
-                if stride >= KV_PAGE_SIZE {
-                    let next_periodic = ((start_pos / stride) + 1) * stride;
-                    if next_periodic > start_pos
-                        && next_periodic < prompt_len
-                        && next_periodic <= start_pos + chunk_len
-                    {
-                        chunk_len = next_periodic - start_pos;
-                        if ckpt_kind.is_none() {
-                            ckpt_kind = Some(CheckpointKind::Periodic);
-                        }
+                    chunk_len = next_periodic - start_pos;
+                    if ckpt_kind.is_none() {
+                        ckpt_kind = Some(CheckpointKind::Periodic);
                     }
                 }
+            }
 
-                // 3. Before the final `< 64`-token tail, align cleanly to the last full `64`-token
-                //    page boundary so TurnEnd checkpointing is 100% page-aligned even when
-                //    `last_full_page_end` coincides with a regular `prefill_chunk_tokens` boundary!
+            // 3. Before the final `< 64`-token tail, align cleanly to the last full `64`-token
+            //    page boundary for prompts >= 3 pages (192 tokens) so TurnEnd checkpointing is
+            //    100% page-aligned, while avoiding splitting short `< 192`-tok prompts into
+            //    two full-model passes (cutting short-prompt TTFT nearly in half!).
+            if prompt_len >= KV_PAGE_SIZE * 3 {
                 let last_full_page_end = (prompt_len.saturating_sub(1)) & !(KV_PAGE_SIZE - 1);
                 if last_full_page_end > start_pos && last_full_page_end <= start_pos + chunk_len {
                     if last_full_page_end < start_pos + chunk_len {
@@ -1237,71 +1522,61 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                     }
                 }
             }
-
-            let is_last = start_pos + chunk_len == prompt_len;
-            (
-                start_pos,
-                prompt_len,
-                seq.system_boundary_pos,
-                seq.system_ckpt_saved,
-                chunk_len,
-                is_last,
-                ckpt_kind,
-            )
-        };
-        let _ = (prompt_len, sys_bound, sys_saved);
-
-        let target_tokens = start_pos + chunk_len;
-        let idx = match self.ensure_pages_with_preemption(orig_idx, target_tokens, now) {
-            Ok(i) => i,
-            Err(err) => {
-                self.fail_running_seq(orig_idx, err, now);
-                return;
-            }
-        };
-
-        let is_solo = self.running.len() == 1 && self.waiting.is_empty();
-        let want_dflash = is_solo
-            && !self.running[idx].no_draft
-            && self.backend.metadata().supports_dflash2;
-        if want_dflash && self.drafter_owner != Some(self.running[idx].req_id) {
-            self.backend.invalidate_drafter();
-            self.drafter_owner = Some(self.running[idx].req_id);
-        } else if !want_dflash && self.drafter_owner == Some(self.running[idx].req_id) {
-            self.drafter_owner = None;
-            self.backend.invalidate_drafter();
         }
 
-        let slot_id = self.running[idx].slot_id;
-        let chunk_tokens: Vec<u32> =
-            self.running[idx].prompt_tokens[start_pos..target_tokens].to_vec();
-        let block_table_copy: Vec<u32> = self.running[idx].page_table.block_table.clone();
+        let is_last = start_pos + chunk_len == prompt_len;
+        (start_pos, prompt_len, chunk_len, is_last, ckpt_kind)
+    }
 
-        let t0 = Instant::now();
-        let prefill_res = self.backend.prefill_chunk_paged(
-            slot_id,
-            &chunk_tokens,
-            start_pos,
-            &block_table_copy,
-            is_last_chunk,
-            want_dflash,
-        );
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.prefill_chunks_total += 1;
+    fn resolve_prefill_draft_slot(
+        &mut self,
+        idx: usize,
+        target_tokens: usize,
+        prompt_len: usize,
+    ) -> Option<usize> {
+        let max_dslots = self.max_drafter_slots();
+        let req_id = self.running[idx].req_id;
+        let eligible = max_dslots > 0
+            && self.running.len() <= max_dslots
+            && (self.running.len() + self.waiting.len()) <= max_dslots
+            && !self.running[idx].no_draft
+            && self.backend.metadata().supports_dflash2;
+        if !eligible {
+            self.release_drafter_slot_of(req_id, true);
+            return None;
+        }
+        let dslot = self.ensure_drafter_slot_for(req_id)?;
+        // DFlash2 SWA ring only holds the trailing 2,048 tokens: skip target feature capture
+        // and 5-layer drafter injection on all earlier prefill chunks!
+        const DFLASH_PREFILL_CAPTURE_WINDOW: usize = 2048;
+        if target_tokens > prompt_len.saturating_sub(DFLASH_PREFILL_CAPTURE_WINDOW) {
+            Some(dslot)
+        } else {
+            None
+        }
+    }
 
-        let logits_opt = match prefill_res {
-            Ok(l) => l,
-            Err(err) => {
-                self.fail_running_seq(idx, err, Instant::now());
-                return;
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn apply_prefill_segment_result(
+        &mut self,
+        req_id: u64,
+        chunk_tokens: &[u32],
+        target_tokens: usize,
+        is_last_chunk: bool,
+        ckpt_kind_after: Option<CheckpointKind>,
+        ram_ckpt_enabled: bool,
+        elapsed_ms: f64,
+        prefill_out_opt: Option<PrefillOutput>,
+        now_after: Instant,
+    ) {
+        let Some(idx) = self.running.iter().position(|s| s.req_id == req_id) else {
+            return;
         };
-
-        let now_after = Instant::now();
+        let slot_id = self.running[idx].slot_id;
         {
             let seq = &mut self.running[idx];
             seq.prefill_ms += elapsed_ms;
-            seq.all_tokens.extend_from_slice(&chunk_tokens);
+            seq.all_tokens.extend_from_slice(chunk_tokens);
             seq.pos = target_tokens;
         }
 
@@ -1325,8 +1600,21 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         }
 
         if is_last_chunk {
-            let mut logits = match logits_opt {
-                Some(l) if !l.is_empty() => l,
+            let first_tok = match prefill_out_opt {
+                Some(PrefillOutput::GreedyToken(tok)) => {
+                    self.running[idx].decode_start = Some(now_after);
+                    tok
+                }
+                Some(PrefillOutput::FullLogits(mut logits)) if !logits.is_empty() => {
+                    let seq = &mut self.running[idx];
+                    seq.decode_start = Some(now_after);
+                    sample_token_from_logits(
+                        &mut logits,
+                        &seq.sampling,
+                        &seq.all_tokens,
+                        &mut seq.rng,
+                    )
+                }
                 _ => {
                     self.fail_running_seq(
                         idx,
@@ -1335,12 +1623,6 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                     );
                     return;
                 }
-            };
-
-            let first_tok = {
-                let seq = &mut self.running[idx];
-                seq.decode_start = Some(now_after);
-                sample_token_from_logits(&mut logits, &seq.sampling, &seq.all_tokens, &mut seq.rng)
             };
 
             let stop_res = self.running[idx].on_generated_token(&self.backend, first_tok);
@@ -1354,27 +1636,299 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                     seq.phase = SeqPhase::Decoding;
                 }
                 Err(()) => {
-                    let rid = self.running[idx].req_id;
-                    self.cancel_request(rid);
+                    self.cancel_request(req_id);
                 }
             }
         }
     }
 
-    fn step_decode(&mut self) {
+    fn step_prefill_chunk(&mut self, orig_idx: usize) {
         let now = Instant::now();
+        let ram_ckpt_enabled =
+            self.backend.requires_recurrent_checkpoint() && self.kv_pool.checkpoints.max_bytes() > 0;
+        let effective_chunk = self.effective_prefill_chunk_budget();
+        let (start_pos, prompt_len, chunk_len, is_last_chunk, ckpt_kind_after) =
+            self.plan_prefill_segment(orig_idx, effective_chunk, ram_ckpt_enabled);
 
-        // Fast Path: Solo `B = 1` with ZERO other running sequences!
-        if self.running.len() == 1 && self.running[0].phase == SeqPhase::Decoding {
-            self.step_decode_b1_fast_path(now);
+        let target_tokens = start_pos + chunk_len;
+        let idx = match self.ensure_pages_with_preemption(orig_idx, target_tokens, now) {
+            Ok(i) => i,
+            Err(err) => {
+                self.fail_running_seq(orig_idx, err, now);
+                return;
+            }
+        };
+
+        let req_id = self.running[idx].req_id;
+        let draft_slot = self.resolve_prefill_draft_slot(idx, target_tokens, prompt_len);
+        let slot_id = self.running[idx].slot_id;
+        let fast_gpu_greedy = is_last_chunk && self.running[idx].sampling.is_fast_gpu_greedy();
+        let chunk_tokens: Vec<u32> =
+            self.running[idx].prompt_tokens[start_pos..target_tokens].to_vec();
+        let block_table_copy: Vec<u32> = self.running[idx].page_table.block_table.clone();
+
+        let t0 = Instant::now();
+        let prefill_res = self.backend.prefill_chunk_paged_with_draft_slot(
+            slot_id,
+            &chunk_tokens,
+            start_pos,
+            &block_table_copy,
+            is_last_chunk,
+            fast_gpu_greedy,
+            draft_slot,
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.prefill_chunks_total += 1;
+
+        let prefill_out_opt = match prefill_res {
+            Ok(l) => l,
+            Err(err) => {
+                self.fail_running_seq(idx, err, Instant::now());
+                return;
+            }
+        };
+
+        let now_after = Instant::now();
+        self.apply_prefill_segment_result(
+            req_id,
+            &chunk_tokens,
+            target_tokens,
+            is_last_chunk,
+            ckpt_kind_after,
+            ram_ckpt_enabled,
+            elapsed_ms,
+            prefill_out_opt,
+            now_after,
+        );
+    }
+
+    /// Packs `K = 2..=8` concurrently prefilling sequences (up to `effective_chunk` total tokens)
+    /// into ONE shared MoE/GEMM/HC/AttnRes forward pass (`prefill_packed_paged`) — slashing
+    /// Hermes 4-subagent wave prefill & multi-user simultaneous TTFT by ~2–3x!
+    fn step_prefill_packed(&mut self) {
+        let now = Instant::now();
+        let ram_ckpt_enabled =
+            self.backend.requires_recurrent_checkpoint() && self.kv_pool.checkpoints.max_bytes() > 0;
+        let total_budget = self.effective_prefill_chunk_budget();
+        let backend_cap = self.backend.max_prefill_chunk();
+        let max_total = if backend_cap > 0 {
+            total_budget.min(backend_cap)
+        } else {
+            total_budget
+        };
+
+        struct PlannedSeg {
+            req_id: u64,
+            start_pos: usize,
+            prompt_len: usize,
+            chunk_len: usize,
+            is_last_chunk: bool,
+            ckpt_kind_after: Option<CheckpointKind>,
+        }
+
+        let mut planned: Vec<PlannedSeg> = Vec::with_capacity(SCHEDULER_MAX_VERIFY_M);
+        let mut remaining_budget = max_total;
+        for (idx, seq) in self.running.iter().enumerate() {
+            if seq.phase != SeqPhase::Prefilling {
+                continue;
+            }
+            if remaining_budget == 0 || planned.len() >= SCHEDULER_MAX_VERIFY_M {
+                break;
+            }
+            let (start_pos, prompt_len, chunk_len, is_last_chunk, ckpt_kind_after) =
+                self.plan_prefill_segment(idx, remaining_budget, ram_ckpt_enabled);
+            if chunk_len == 0 {
+                continue;
+            }
+            planned.push(PlannedSeg {
+                req_id: seq.req_id,
+                start_pos,
+                prompt_len,
+                chunk_len,
+                is_last_chunk,
+                ckpt_kind_after,
+            });
+            remaining_budget = remaining_budget.saturating_sub(chunk_len);
+        }
+
+        if planned.len() <= 1 {
+            if let Some(first_idx) = self
+                .running
+                .iter()
+                .position(|s| s.phase == SeqPhase::Prefilling)
+            {
+                self.step_prefill_chunk(first_idx);
+            }
             return;
         }
 
-        // Batched `B <= 8` Continuous Batching Decode across all currently decoding sequences.
-        if self.drafter_owner.is_some() {
-            self.drafter_owner = None;
-            self.backend.invalidate_drafter();
+        // Reserve KV pages for each planned segment (handling rare preemption safely by req_id).
+        let mut ready: Vec<PlannedSeg> = Vec::with_capacity(planned.len());
+        for seg in planned {
+            let Some(cur_idx) = self.running.iter().position(|s| s.req_id == seg.req_id) else {
+                continue;
+            };
+            let target_tokens = seg.start_pos + seg.chunk_len;
+            match self.ensure_pages_with_preemption(cur_idx, target_tokens, now) {
+                Ok(_) => ready.push(seg),
+                Err(err) => {
+                    if let Some(ei) = self.running.iter().position(|s| s.req_id == seg.req_id) {
+                        self.fail_running_seq(ei, err, now);
+                    }
+                }
+            }
         }
+        // Filter out any earlier segment that got preempted by a later segment's reservation.
+        ready.retain(|seg| self.running.iter().any(|s| s.req_id == seg.req_id));
+        if ready.is_empty() {
+            return;
+        }
+        if ready.len() == 1 {
+            if let Some(idx) = self
+                .running
+                .iter()
+                .position(|s| s.req_id == ready[0].req_id)
+            {
+                self.step_prefill_chunk(idx);
+            }
+            return;
+        }
+
+        let k = ready.len();
+        let mut slot_ids = Vec::with_capacity(k);
+        let mut token_bufs: Vec<Vec<u32>> = Vec::with_capacity(k);
+        let mut block_tables: Vec<Vec<u32>> = Vec::with_capacity(k);
+        let mut fast_greedies = Vec::with_capacity(k);
+        let mut draft_slots = Vec::with_capacity(k);
+
+        for seg in &ready {
+            let idx = self
+                .running
+                .iter()
+                .position(|s| s.req_id == seg.req_id)
+                .unwrap();
+            let target_tokens = seg.start_pos + seg.chunk_len;
+            let dslot = self.resolve_prefill_draft_slot(idx, target_tokens, seg.prompt_len);
+            let seq = &self.running[idx];
+            slot_ids.push(seq.slot_id);
+            token_bufs.push(seq.prompt_tokens[seg.start_pos..target_tokens].to_vec());
+            block_tables.push(seq.page_table.block_table.clone());
+            fast_greedies.push(seg.is_last_chunk && seq.sampling.is_fast_gpu_greedy());
+            draft_slots.push(dslot);
+        }
+
+        let items: Vec<PackedPrefillItem<'_>> = (0..k)
+            .map(|i| PackedPrefillItem {
+                slot_id: slot_ids[i],
+                tokens: &token_bufs[i],
+                start_pos: ready[i].start_pos,
+                block_table: &block_tables[i],
+                want_logits: ready[i].is_last_chunk,
+                fast_gpu_greedy: fast_greedies[i],
+                draft_slot: draft_slots[i],
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        let res = self.backend.prefill_packed_paged(&items);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.prefill_chunks_total += k as u64;
+        self.packed_prefill_batches_total += 1;
+
+        let outs = match res {
+            Ok(o) if o.len() == k => o,
+            Ok(o) => {
+                let err = format!(
+                    "prefill_packed_paged returned {} outputs for {} segments",
+                    o.len(),
+                    k
+                );
+                for seg in &ready {
+                    if let Some(ei) = self.running.iter().position(|s| s.req_id == seg.req_id) {
+                        self.fail_running_seq(ei, err.clone(), Instant::now());
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                for seg in &ready {
+                    if let Some(ei) = self.running.iter().position(|s| s.req_id == seg.req_id) {
+                        self.fail_running_seq(ei, err.clone(), Instant::now());
+                    }
+                }
+                return;
+            }
+        };
+
+        let now_after = Instant::now();
+        for (i, (seg, out_opt)) in ready.into_iter().zip(outs.into_iter()).enumerate() {
+            let target_tokens = seg.start_pos + seg.chunk_len;
+            self.apply_prefill_segment_result(
+                seg.req_id,
+                &token_bufs[i],
+                target_tokens,
+                seg.is_last_chunk,
+                seg.ckpt_kind_after,
+                ram_ckpt_enabled,
+                elapsed_ms,
+                out_opt,
+                now_after,
+            );
+        }
+    }
+
+    fn step_decode(&mut self) {
+        let now = Instant::now();
+        let max_dslots = self.max_drafter_slots();
+
+        // Fast Path 1: Solo `B = 1` with ZERO other running sequences!
+        if self.running.len() == 1 && self.running[0].phase == SeqPhase::Decoding {
+            self.step_decode_single_active(0, now);
+            return;
+        }
+
+        // Fast Path 2: Batched `B = 2` DFlash2 (`2` decoding seqs with live drafter slots,
+        // `2 x M <= 4 = <= 8` verified in ONE target forward pass)!
+        if self.running.len() == 2
+            && self.b2_dflash_enabled
+            && max_dslots >= 2
+            && self.backend.metadata().supports_dflash2
+            && self.running[0].phase == SeqPhase::Decoding
+            && self.running[1].phase == SeqPhase::Decoding
+            && self.running[0].pending_token.is_some()
+            && self.running[1].pending_token.is_some()
+            && !self.running[0].no_draft
+            && !self.running[1].no_draft
+        {
+            if let (Some(ds0), Some(ds1)) = (
+                self.drafter_slot_of(self.running[0].req_id),
+                self.drafter_slot_of(self.running[1].req_id),
+            ) {
+                if ds0 != ds1 {
+                    self.step_decode_b2_speculative(ds0, ds1, now);
+                    return;
+                }
+            }
+        }
+
+        // Fast Path 3: 1 active decoder while a 2nd sequence is prefilling and `max_dslots >= 2`
+        // keeps seq 0 on full DFlash2 without invalidating its drafter slot!
+        if self.running.len() <= max_dslots {
+            let dec_indices: Vec<usize> = self
+                .running
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.phase == SeqPhase::Decoding && s.pending_token.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            if dec_indices.len() == 1 {
+                self.step_decode_single_active(dec_indices[0], now);
+                return;
+            }
+        }
+
+        // Batched `B <= 8` Continuous Batching Decode across all currently decoding sequences.
+        self.release_all_drafter_slots();
 
         // Collect req_ids of decoding sequences (stable across any preemption index shift).
         let dec_req_ids: Vec<u64> = self
@@ -1414,7 +1968,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
 
         // If preemption reduced us down to 1 solo sequence, dispatch into B=1 fast path!
         if self.running.len() == 1 && active_indices.len() == 1 {
-            self.step_decode_b1_fast_path(now);
+            self.step_decode_single_active(0, now);
             return;
         }
 
@@ -1436,10 +1990,16 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             positions.push(seq.pos);
             block_tables.push(seq.page_table.block_table.clone());
             samplings.push(seq.sampling);
-            let win_len = seq.sampling.repeat_last_n.max(1);
-            let tail_start = seq.all_tokens.len().saturating_sub(win_len);
-            let mut rec = seq.all_tokens[tail_start..].to_vec();
-            rec.push(pending);
+            let rec = if seq.sampling.has_repeat_penalty() {
+                let win_len = seq.sampling.repeat_last_n.max(1);
+                let tail_start = seq.all_tokens.len().saturating_sub(win_len);
+                let mut v = Vec::with_capacity(seq.all_tokens.len() - tail_start + 1);
+                v.extend_from_slice(&seq.all_tokens[tail_start..]);
+                v.push(pending);
+                v
+            } else {
+                Vec::new()
+            };
             recent_copies.push(rec);
             rng_clones.push(seq.rng.clone());
         }
@@ -1550,44 +2110,280 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         }
     }
 
-    fn step_decode_b1_fast_path(&mut self, now: Instant) {
-        let use_dflash = !self.running[0].no_draft
-            && self.backend.metadata().supports_dflash2
-            && self.drafter_owner == Some(self.running[0].req_id);
+    fn apply_spec_step_outcome(
+        &mut self,
+        idx: usize,
+        anchor_tok: u32,
+        step: B1SpecStepResult,
+        rng_after: PhiloxRng,
+        now_after: Instant,
+    ) -> Result<Option<ServerStopReason>, ()> {
         let ctx_limit = self.backend.metadata().ctx_size;
-        let cur_pos = self.running[0].pos;
+        let slot_id = self.running[idx].slot_id;
+        let n_emitted = step.emitted_tokens.len();
+        {
+            let seq = &mut self.running[idx];
+            seq.rng = rng_after;
+            seq.all_tokens.push(anchor_tok);
+            for &t in &step.emitted_tokens[..n_emitted - 1] {
+                seq.all_tokens.push(t);
+            }
+            seq.pos += n_emitted;
+            seq.steps += 1;
+            seq.draft_n += step.draft_n;
+            seq.draft_n_accepted += step.draft_n_accepted;
+            seq.draft_ms += step.draft_ms;
+            seq.target_ms += step.target_ms;
+            seq.finish_ms += step.finish_ms;
+        }
+
+        let committed_nid = self.commit_full_pages_for(idx, now_after);
+        let new_pos = self.running[idx].pos;
+        let ram_ckpt_enabled =
+            self.backend.requires_recurrent_checkpoint() && self.kv_pool.checkpoints.max_bytes() > 0;
+        if ram_ckpt_enabled && new_pos % (KV_PAGE_SIZE * 4) == 0 {
+            if let Some(nid) = committed_nid {
+                if self.running[idx].last_ckpt_node != Some(nid) {
+                    if let Ok(blob) = self.backend.snapshot_slot(slot_id, new_pos) {
+                        if self
+                            .kv_pool
+                            .store_checkpoint(nid, CheckpointKind::TurnEnd, blob, now_after)
+                        {
+                            self.running[idx].last_ckpt_node = Some(nid);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, &tok) in step.emitted_tokens.iter().enumerate() {
+            let is_last = i + 1 == n_emitted;
+            match self.running[idx].on_generated_token(&self.backend, tok) {
+                Ok(Some(reason)) => return Ok(Some(reason)),
+                Ok(None) => {
+                    if is_last {
+                        if new_pos + 1 >= ctx_limit {
+                            return Ok(Some(ServerStopReason::Length));
+                        }
+                        self.running[idx].pending_token = Some(tok);
+                    }
+                }
+                Err(()) => return Err(()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn step_decode_b2_speculative(&mut self, ds0: usize, ds1: usize, now: Instant) {
+        let ctx_limit = self.backend.metadata().ctx_size;
+        let rids = [self.running[0].req_id, self.running[1].req_id];
+        let mut max_advs = [0usize; 2];
+        for k in 0..2 {
+            let seq = &self.running[k];
+            let rem_ctx = ctx_limit.saturating_sub(seq.pos);
+            let rem_gen = if seq.max_new_tokens > 0 {
+                seq.max_new_tokens.saturating_sub(seq.generated_tokens.len())
+            } else {
+                4
+            };
+            max_advs[k] = 4.min(rem_ctx).min(rem_gen);
+            if max_advs[k] == 0 {
+                self.finish_running_seq(k, ServerStopReason::Length, now);
+                return;
+            }
+        }
+
+        // Ensure KV pages for both sequences (up to pos + max_adv <= pos + 4).
+        for k in 0..2 {
+            let Some(cur_idx) = self.running.iter().position(|s| s.req_id == rids[k]) else {
+                continue;
+            };
+            let need_tokens = self.running[cur_idx].pos + max_advs[k];
+            if let Err(err) = self.ensure_pages_with_preemption(cur_idx, need_tokens, now) {
+                if let Some(ei) = self.running.iter().position(|s| s.req_id == rids[k]) {
+                    self.fail_running_seq(ei, err, now);
+                }
+            }
+        }
+        // If preemption reduced us below 2 sequences, finish via single-active fast path!
+        if self.running.len() < 2 {
+            if self.running.len() == 1 && self.running[0].phase == SeqPhase::Decoding {
+                self.step_decode_single_active(0, now);
+            }
+            return;
+        }
+        let Some(idx0) = self.running.iter().position(|s| s.req_id == rids[0]) else {
+            return;
+        };
+        let Some(idx1) = self.running.iter().position(|s| s.req_id == rids[1]) else {
+            return;
+        };
+        let idxs = [idx0, idx1];
+        let dslots = [ds0, ds1];
+
+        let mut slot_ids = [0usize; 2];
+        let mut anchors = [0u32; 2];
+        let mut positions = [0usize; 2];
+        let mut samplings = [ExtendedSamplingParams::default(); 2];
+        let mut bts: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut recents: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        let mut rng0 = self.running[idx0].rng.clone();
+        let mut rng1 = self.running[idx1].rng.clone();
+
+        for k in 0..2 {
+            let seq = &self.running[idxs[k]];
+            let anchor = seq.pending_token.unwrap();
+            slot_ids[k] = seq.slot_id;
+            anchors[k] = anchor;
+            positions[k] = seq.pos;
+            samplings[k] = seq.sampling;
+            bts[k] = seq.page_table.block_table.clone();
+            if seq.sampling.has_repeat_penalty() {
+                let win_len = seq.sampling.repeat_last_n.max(1);
+                let tail_start = seq.all_tokens.len().saturating_sub(win_len);
+                let mut v = Vec::with_capacity(seq.all_tokens.len() - tail_start + 1);
+                v.extend_from_slice(&seq.all_tokens[tail_start..]);
+                v.push(anchor);
+                recents[k] = v;
+            }
+        }
+
+        let items = [
+            B2SpecItem {
+                slot_id: slot_ids[0],
+                draft_slot: dslots[0],
+                anchor_token: anchors[0],
+                anchor_pos: positions[0],
+                block_table: &bts[0],
+                sampling: samplings[0],
+                max_draft_len: max_advs[0],
+            },
+            B2SpecItem {
+                slot_id: slot_ids[1],
+                draft_slot: dslots[1],
+                anchor_token: anchors[1],
+                anchor_pos: positions[1],
+                block_table: &bts[1],
+                sampling: samplings[1],
+                max_draft_len: max_advs[1],
+            },
+        ];
+
+        let res = self.backend.step_b2_speculative_paged(
+            &items,
+            [recents[0].as_slice(), recents[1].as_slice()],
+            [&mut rng0, &mut rng1],
+        );
+        self.b2_spec_steps_total += 1;
+        self.batched_decode_steps_total += 1;
+
+        let out = match res {
+            Ok(o)
+                if !o.seqs[0].emitted_tokens.is_empty() && !o.seqs[1].emitted_tokens.is_empty() =>
+            {
+                o
+            }
+            Ok(_) => {
+                let err = "B=2 speculative step emitted 0 tokens".to_string();
+                for &rid in rids.iter().rev() {
+                    if let Some(ei) = self.running.iter().position(|s| s.req_id == rid) {
+                        self.fail_running_seq(ei, err.clone(), Instant::now());
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                for &rid in rids.iter().rev() {
+                    if let Some(ei) = self.running.iter().position(|s| s.req_id == rid) {
+                        self.fail_running_seq(ei, err.clone(), Instant::now());
+                    }
+                }
+                return;
+            }
+        };
+
+        let now_after = Instant::now();
+        let [step0, step1] = out.seqs;
+        let steps = [step0, step1];
+        let rngs_after = [rng0, rng1];
+        let mut to_finish: Vec<(u64, ServerStopReason)> = Vec::new();
+        let mut to_cancel: Vec<u64> = Vec::new();
+
+        for (k, (step, rng_after)) in steps.into_iter().zip(rngs_after.into_iter()).enumerate() {
+            let Some(cur_idx) = self.running.iter().position(|s| s.req_id == rids[k]) else {
+                continue;
+            };
+            match self.apply_spec_step_outcome(cur_idx, anchors[k], step, rng_after, now_after) {
+                Ok(Some(reason)) => to_finish.push((rids[k], reason)),
+                Ok(None) => {}
+                Err(()) => to_cancel.push(rids[k]),
+            }
+        }
+
+        for (rid, reason) in to_finish {
+            if let Some(idx) = self.running.iter().position(|s| s.req_id == rid) {
+                self.finish_running_seq(idx, reason, now_after);
+            }
+        }
+        for rid in to_cancel {
+            self.cancel_request(rid);
+        }
+    }
+
+    fn step_decode_single_active(&mut self, orig_idx: usize, now: Instant) {
+        let req_id = self.running[orig_idx].req_id;
+        let dslot_opt = if !self.running[orig_idx].no_draft
+            && self.backend.metadata().supports_dflash2
+        {
+            self.drafter_slot_of(req_id)
+        } else {
+            None
+        };
+        let use_dflash = dslot_opt.is_some();
+        let ctx_limit = self.backend.metadata().ctx_size;
+        let cur_pos = self.running[orig_idx].pos;
         let max_advance = if use_dflash {
             SCHEDULER_MAX_VERIFY_M.min(ctx_limit.saturating_sub(cur_pos))
         } else {
-            1
+            1.min(ctx_limit.saturating_sub(cur_pos))
         };
         if max_advance == 0 {
-            self.finish_running_seq(0, ServerStopReason::Length, now);
+            self.finish_running_seq(orig_idx, ServerStopReason::Length, now);
             return;
         }
 
         let need_tokens = cur_pos + max_advance;
-        if let Err(err) = self.ensure_pages_with_preemption(0, need_tokens, now) {
-            self.fail_running_seq(0, err, now);
-            return;
-        }
+        let idx = match self.ensure_pages_with_preemption(orig_idx, need_tokens, now) {
+            Ok(i) => i,
+            Err(err) => {
+                self.fail_running_seq(orig_idx, err, now);
+                return;
+            }
+        };
 
-        let slot_id = self.running[0].slot_id;
-        let anchor_tok = self.running[0].pending_token.unwrap();
-        let block_table_copy = self.running[0].page_table.block_table.clone();
-        let sampling = self.running[0].sampling;
-        let mut rng_copy = self.running[0].rng.clone();
+        let slot_id = self.running[idx].slot_id;
+        let anchor_tok = self.running[idx].pending_token.unwrap();
+        let block_table_copy = self.running[idx].page_table.block_table.clone();
+        let sampling = self.running[idx].sampling;
+        let mut rng_copy = self.running[idx].rng.clone();
 
-        let win_len = sampling.repeat_last_n.max(1);
-        let tail_start = self.running[0].all_tokens.len().saturating_sub(win_len);
-        let mut recent = self.running[0].all_tokens[tail_start..].to_vec();
-        recent.push(anchor_tok);
+        let recent = if sampling.has_repeat_penalty() {
+            let win_len = sampling.repeat_last_n.max(1);
+            let tail_start = self.running[idx].all_tokens.len().saturating_sub(win_len);
+            let mut v = Vec::with_capacity(self.running[idx].all_tokens.len() - tail_start + 1);
+            v.extend_from_slice(&self.running[idx].all_tokens[tail_start..]);
+            v.push(anchor_tok);
+            v
+        } else {
+            Vec::new()
+        };
 
         self.b1_fast_steps_total += 1;
 
-        if use_dflash {
-            let res = self.backend.step_b1_speculative_paged(
+        if let Some(dslot) = dslot_opt {
+            let res = self.backend.step_b1_speculative_paged_slot(
                 slot_id,
+                dslot,
                 anchor_tok,
                 cur_pos,
                 &block_table_copy,
@@ -1599,79 +2395,23 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
                 Ok(s) if !s.emitted_tokens.is_empty() => s,
                 Ok(_) => {
                     self.fail_running_seq(
-                        0,
+                        idx,
                         "B=1 speculative step emitted 0 tokens".into(),
                         Instant::now(),
                     );
                     return;
                 }
                 Err(err) => {
-                    self.fail_running_seq(0, err, Instant::now());
+                    self.fail_running_seq(idx, err, Instant::now());
                     return;
                 }
             };
 
             let now_after = Instant::now();
-            let n_emitted = step.emitted_tokens.len();
-            // The backend evaluated and committed `[anchor_tok, emitted[0..n_emitted-1]]` into KV,
-            // leaving `emitted[n_emitted - 1]` as the next `pending_token`!
-            {
-                let seq = &mut self.running[0];
-                seq.rng = rng_copy;
-                seq.all_tokens.push(anchor_tok);
-                for &t in &step.emitted_tokens[..n_emitted - 1] {
-                    seq.all_tokens.push(t);
-                }
-                seq.pos += n_emitted;
-                seq.steps += 1;
-                seq.draft_n += step.draft_n;
-                seq.draft_n_accepted += step.draft_n_accepted;
-                seq.draft_ms += step.draft_ms;
-                seq.target_ms += step.target_ms;
-                seq.finish_ms += step.finish_ms;
-            }
-
-            let committed_nid = self.commit_full_pages_for(0, now_after);
-            let new_pos = self.running[0].pos;
-            let ram_ckpt_enabled = self.backend.requires_recurrent_checkpoint()
-                && self.kv_pool.checkpoints.max_bytes() > 0;
-            if ram_ckpt_enabled && new_pos % (KV_PAGE_SIZE * 4) == 0 {
-                if let Some(nid) = committed_nid {
-                    if self.running[0].last_ckpt_node != Some(nid) {
-                        if let Ok(blob) = self.backend.snapshot_slot(slot_id, new_pos) {
-                            if self
-                                .kv_pool
-                                .store_checkpoint(nid, CheckpointKind::TurnEnd, blob, now_after)
-                            {
-                                self.running[0].last_ckpt_node = Some(nid);
-                            }
-                        }
-                    }
-                }
-            }
-
-            for (i, &tok) in step.emitted_tokens.iter().enumerate() {
-                let is_last = i + 1 == n_emitted;
-                match self.running[0].on_generated_token(&self.backend, tok) {
-                    Ok(Some(reason)) => {
-                        self.finish_running_seq(0, reason, now_after);
-                        return;
-                    }
-                    Ok(None) => {
-                        if is_last {
-                            if new_pos + 1 >= ctx_limit {
-                                self.finish_running_seq(0, ServerStopReason::Length, now_after);
-                                return;
-                            }
-                            self.running[0].pending_token = Some(tok);
-                        }
-                    }
-                    Err(()) => {
-                        let rid = self.running[0].req_id;
-                        self.cancel_request(rid);
-                        return;
-                    }
-                }
+            match self.apply_spec_step_outcome(idx, anchor_tok, step, rng_copy, now_after) {
+                Ok(Some(reason)) => self.finish_running_seq(idx, reason, now_after),
+                Ok(None) => {}
+                Err(()) => self.cancel_request(req_id),
             }
         } else {
             let res = self.backend.step_b1_decode_paged(
@@ -1686,7 +2426,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             let step = match res {
                 Ok(s) => s,
                 Err(err) => {
-                    self.fail_running_seq(0, err, Instant::now());
+                    self.fail_running_seq(idx, err, Instant::now());
                     return;
                 }
             };
@@ -1694,7 +2434,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             let now_after = Instant::now();
             let new_pos;
             {
-                let seq = &mut self.running[0];
+                let seq = &mut self.running[idx];
                 seq.rng = rng_copy;
                 seq.all_tokens.push(anchor_tok);
                 seq.pos += 1;
@@ -1706,17 +2446,17 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             if new_pos % KV_PAGE_SIZE == 0 {
                 let ram_ckpt_enabled = self.backend.requires_recurrent_checkpoint()
                     && self.kv_pool.checkpoints.max_bytes() > 0;
-                if let Some(nid) = self.commit_full_pages_for(0, now_after) {
+                if let Some(nid) = self.commit_full_pages_for(idx, now_after) {
                     if ram_ckpt_enabled
                         && new_pos % (KV_PAGE_SIZE * 4) == 0
-                        && self.running[0].last_ckpt_node != Some(nid)
+                        && self.running[idx].last_ckpt_node != Some(nid)
                     {
                         if let Ok(blob) = self.backend.snapshot_slot(slot_id, new_pos) {
                             if self
                                 .kv_pool
                                 .store_checkpoint(nid, CheckpointKind::TurnEnd, blob, now_after)
                             {
-                                self.running[0].last_ckpt_node = Some(nid);
+                                self.running[idx].last_ckpt_node = Some(nid);
                             }
                         }
                     }
@@ -1724,18 +2464,15 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             }
 
             if new_pos + 1 >= ctx_limit {
-                let _ = self.running[0].on_generated_token(&self.backend, step.token);
-                self.finish_running_seq(0, ServerStopReason::Length, now_after);
+                let _ = self.running[idx].on_generated_token(&self.backend, step.token);
+                self.finish_running_seq(idx, ServerStopReason::Length, now_after);
                 return;
             }
 
-            match self.running[0].on_generated_token(&self.backend, step.token) {
-                Ok(Some(reason)) => self.finish_running_seq(0, reason, now_after),
-                Ok(None) => self.running[0].pending_token = Some(step.token),
-                Err(()) => {
-                    let rid = self.running[0].req_id;
-                    self.cancel_request(rid);
-                }
+            match self.running[idx].on_generated_token(&self.backend, step.token) {
+                Ok(Some(reason)) => self.finish_running_seq(idx, reason, now_after),
+                Ok(None) => self.running[idx].pending_token = Some(step.token),
+                Err(()) => self.cancel_request(req_id),
             }
         }
     }
@@ -1771,9 +2508,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         let summary = seq.build_summary(stop_reason);
         self.kv_pool.release_sequence(&mut seq.page_table, now);
         self.free_slots.push(seq.slot_id);
-        if self.drafter_owner == Some(seq.req_id) {
-            self.drafter_owner = None;
-        }
+        self.release_drafter_slot_of(seq.req_id, false);
         self.completed_requests_total += 1;
         let _ = seq.stream_tx.send(StreamEventMsg::Finished(summary));
     }
@@ -1782,10 +2517,7 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
         let mut seq = self.running.remove(idx);
         self.kv_pool.release_sequence(&mut seq.page_table, now);
         self.free_slots.push(seq.slot_id);
-        if self.drafter_owner == Some(seq.req_id) {
-            self.drafter_owner = None;
-            self.backend.invalidate_drafter();
-        }
+        self.release_drafter_slot_of(seq.req_id, true);
         let _ = seq.stream_tx.send(StreamEventMsg::Error(err));
     }
 
@@ -1802,8 +2534,10 @@ impl<B: ContinuousBatchBackend> SchedulerCore<B> {
             cancelled_requests_total: self.cancelled_requests_total,
             preemptions_total: self.preemptions_total,
             b1_fast_steps_total: self.b1_fast_steps_total,
+            b2_spec_steps_total: self.b2_spec_steps_total,
             batched_decode_steps_total: self.batched_decode_steps_total,
             prefill_chunks_total: self.prefill_chunks_total,
+            packed_prefill_batches_total: self.packed_prefill_batches_total,
             kv: self.kv_pool.metrics(),
         }
     }
@@ -1885,7 +2619,7 @@ mod tests {
             Ok(())
         }
 
-        fn snapshot_slot(&self, slot_id: usize, _pos_tokens: usize) -> Result<Vec<u8>, String> {
+        fn snapshot_slot(&mut self, slot_id: usize, _pos_tokens: usize) -> Result<Vec<u8>, String> {
             Ok(self.slot_state[slot_id].to_le_bytes().to_vec())
         }
 
@@ -1906,8 +2640,9 @@ mod tests {
             start_pos: usize,
             block_table: &[u32],
             want_logits: bool,
+            fast_gpu_greedy: bool,
             _capture_draft_features: bool,
-        ) -> Result<Option<Vec<f32>>, String> {
+        ) -> Result<Option<PrefillOutput>, String> {
             let need_pages = (start_pos + tokens.len()).div_ceil(KV_PAGE_SIZE);
             if block_table.len() < need_pages {
                 return Err("block_table too small in mock prefill".into());
@@ -1918,10 +2653,14 @@ mod tests {
             }
             self.slot_state[slot_id] = h;
             if want_logits {
-                let mut logits = vec![-10.0f32; self.vocab_size];
                 let target = Self::next_tok_for(h, start_pos + tokens.len());
-                logits[target as usize] = 10.0;
-                Ok(Some(logits))
+                if fast_gpu_greedy {
+                    Ok(Some(PrefillOutput::GreedyToken(target)))
+                } else {
+                    let mut logits = vec![-10.0f32; self.vocab_size];
+                    logits[target as usize] = 10.0;
+                    Ok(Some(PrefillOutput::FullLogits(logits)))
+                }
             } else {
                 Ok(None)
             }
@@ -2178,6 +2917,243 @@ mod tests {
         assert_eq!(out_b.tokens.len(), 16);
 
         let m = h.metrics().unwrap();
+        assert_eq!(m.kv.pages_pinned, 0);
+        assert_eq!(m.kv.pages_private, 0);
+        runner.shutdown_and_join();
+    }
+
+    #[test]
+    fn test_scheduler_b2_speculative_decode_and_slot_handoff() {
+        struct MockB2Backend {
+            inner: MockBatchBackend,
+            b2_calls: Arc<AtomicU64>,
+            b1_slot1_calls: Arc<AtomicU64>,
+        }
+        impl ContinuousBatchBackend for MockB2Backend {
+            fn metadata(&self) -> BackendMetadata {
+                self.inner.metadata()
+            }
+            fn drafter_num_slots(&self) -> usize {
+                2
+            }
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                self.inner.encode_text(text)
+            }
+            fn is_eog(&self, token_id: u32) -> bool {
+                self.inner.is_eog(token_id)
+            }
+            fn decode_token_bytes(&self, token_id: u32, out: &mut Vec<u8>) {
+                self.inner.decode_token_bytes(token_id, out);
+            }
+            fn reset_slot(&mut self, slot_id: usize) -> Result<(), String> {
+                self.inner.reset_slot(slot_id)
+            }
+            fn snapshot_slot(&mut self, slot_id: usize, pos: usize) -> Result<Vec<u8>, String> {
+                self.inner.snapshot_slot(slot_id, pos)
+            }
+            fn restore_slot(&mut self, slot_id: usize, data: &[u8]) -> Result<(), String> {
+                self.inner.restore_slot(slot_id, data)
+            }
+            fn prefill_chunk_paged(
+                &mut self,
+                slot_id: usize,
+                tokens: &[u32],
+                start_pos: usize,
+                block_table: &[u32],
+                want_logits: bool,
+                fast_gpu_greedy: bool,
+                capture: bool,
+            ) -> Result<Option<PrefillOutput>, String> {
+                self.inner.prefill_chunk_paged(
+                    slot_id,
+                    tokens,
+                    start_pos,
+                    block_table,
+                    want_logits,
+                    fast_gpu_greedy,
+                    capture,
+                )
+            }
+            fn step_b1_speculative_paged(
+                &mut self,
+                slot_id: usize,
+                anchor_token: u32,
+                anchor_pos: usize,
+                block_table: &[u32],
+                sampling: &ExtendedSamplingParams,
+                recent_tokens: &[u32],
+                rng: &mut PhiloxRng,
+            ) -> Result<B1SpecStepResult, String> {
+                self.inner.step_b1_speculative_paged(
+                    slot_id,
+                    anchor_token,
+                    anchor_pos,
+                    block_table,
+                    sampling,
+                    recent_tokens,
+                    rng,
+                )
+            }
+            fn step_b1_speculative_paged_slot(
+                &mut self,
+                slot_id: usize,
+                draft_slot: usize,
+                anchor_token: u32,
+                anchor_pos: usize,
+                block_table: &[u32],
+                sampling: &ExtendedSamplingParams,
+                recent_tokens: &[u32],
+                rng: &mut PhiloxRng,
+            ) -> Result<B1SpecStepResult, String> {
+                if draft_slot == 1 {
+                    self.b1_slot1_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.step_b1_speculative_paged(
+                    slot_id,
+                    anchor_token,
+                    anchor_pos,
+                    block_table,
+                    sampling,
+                    recent_tokens,
+                    rng,
+                )
+            }
+            fn step_b2_speculative_paged(
+                &mut self,
+                items: &[B2SpecItem<'_>; 2],
+                recent_tokens: [&[u32]; 2],
+                rngs: [&mut PhiloxRng; 2],
+            ) -> Result<B2SpecStepResult, String> {
+                assert_ne!(items[0].draft_slot, items[1].draft_slot);
+                self.b2_calls.fetch_add(1, Ordering::Relaxed);
+                let mut res = [B1SpecStepResult::default(), B1SpecStepResult::default()];
+                let mut rngs_arr = rngs;
+                for k in 0..2 {
+                    let it = &items[k];
+                    let n_emit = it.max_draft_len.clamp(1, 3);
+                    let mut emitted = Vec::with_capacity(n_emit);
+                    let mut prev = it.anchor_token;
+                    for s in 0..n_emit {
+                        let h = self.inner.slot_state[it.slot_id]
+                            .wrapping_mul(31)
+                            .wrapping_add(prev as u64 + 1);
+                        self.inner.slot_state[it.slot_id] = h;
+                        let nxt = MockBatchBackend::next_tok_for(h, it.anchor_pos + s + 1);
+                        emitted.push(nxt);
+                        prev = nxt;
+                    }
+                    let _ = (recent_tokens[k], &mut rngs_arr[k]);
+                    res[k] = B1SpecStepResult {
+                        emitted_tokens: emitted,
+                        draft_n: n_emit.saturating_sub(1),
+                        draft_n_accepted: n_emit.saturating_sub(1),
+                        draft_ms: 0.1,
+                        target_ms: 0.2,
+                        finish_ms: 0.05,
+                    };
+                }
+                Ok(B2SpecStepResult { seqs: res })
+            }
+            fn step_b1_decode_paged(
+                &mut self,
+                slot_id: usize,
+                token: u32,
+                pos: usize,
+                block_table: &[u32],
+                sampling: &ExtendedSamplingParams,
+                recent_tokens: &[u32],
+                rng: &mut PhiloxRng,
+            ) -> Result<B1DecodeStepResult, String> {
+                self.inner.step_b1_decode_paged(
+                    slot_id,
+                    token,
+                    pos,
+                    block_table,
+                    sampling,
+                    recent_tokens,
+                    rng,
+                )
+            }
+            fn step_batched_decode_paged(
+                &mut self,
+                items: &[BatchedDecodeItem<'_>],
+                recent_tokens: &[&[u32]],
+                rngs: &mut [&mut PhiloxRng],
+            ) -> Result<BatchedDecodeStepResult, String> {
+                self.inner
+                    .step_batched_decode_paged(items, recent_tokens, rngs)
+            }
+        }
+
+        let b2_calls = Arc::new(AtomicU64::new(0));
+        let b1_slot1_calls = Arc::new(AtomicU64::new(0));
+        let backend = MockB2Backend {
+            inner: MockBatchBackend::new(64, 8, true),
+            b2_calls: Arc::clone(&b2_calls),
+            b1_slot1_calls: Arc::clone(&b1_slot1_calls),
+        };
+        let cfg = SchedulerConfig {
+            max_running_seqs: 8,
+            prefill_chunk_tokens: 256,
+            ..Default::default()
+        };
+        let runner = SchedulerRunner::spawn(backend, cfg);
+        let h = runner.handle();
+
+        // Submit 2 concurrent requests: req0 finishes at 10 tokens while req1 runs to 24 tokens
+        // so req1 smoothly transitions from B=2 DFlash2 (slot 1) -> solo B=1 DFlash2 (slot 1)!
+        let p0: Vec<u32> = (0..80u32).map(|i| 10 + (i % 70)).collect();
+        let p1: Vec<u32> = (0..80u32).map(|i| 25 + (i % 70)).collect();
+        let (r0, rx0) = make_req(&h, p0, 10, 0, None);
+        let (r1, rx1) = make_req(&h, p1, 24, 0, None);
+        h.submit(r0).unwrap();
+        h.submit(r1).unwrap();
+
+        let out0 = drain_completion(rx0);
+        let out1 = drain_completion(rx1);
+        assert_eq!(out0.tokens.len(), 10);
+        assert_eq!(out1.tokens.len(), 24);
+        assert!(out0.draft_n > 0 && out1.draft_n > 0);
+        assert!(b2_calls.load(Ordering::Relaxed) > 0, "expected B=2 speculative steps");
+
+        let m = h.metrics().unwrap();
+        assert!(m.b2_spec_steps_total > 0);
+        assert!(m.packed_prefill_batches_total > 0, "expected 2-seq packed prefill");
+        assert_eq!(m.kv.pages_pinned, 0);
+        assert_eq!(m.kv.pages_private, 0);
+        runner.shutdown_and_join();
+    }
+
+    #[test]
+    fn test_scheduler_packed_multi_seq_prefill_four_subagents() {
+        let backend = MockBatchBackend::new(128, 8, false);
+        let cfg = SchedulerConfig {
+            max_running_seqs: 8,
+            prefill_chunk_tokens: 512,
+            ..Default::default()
+        };
+        let runner = SchedulerRunner::spawn(backend, cfg);
+        let h = runner.handle();
+
+        // 4 concurrent subagents each with 100-tok prompt -> packed together in 1 batch!
+        let mut rxs = Vec::new();
+        for s in 0..4u32 {
+            let p: Vec<u32> = (0..100u32).map(|i| 15 + ((i + s * 17) % 80)).collect();
+            let (r, rx) = make_req(&h, p, 8, 0, Some(&format!("wave-sub-{}", s)));
+            h.submit(r).unwrap();
+            rxs.push(rx);
+        }
+        for rx in rxs {
+            let out = drain_completion(rx);
+            assert_eq!(out.tokens.len(), 8);
+        }
+
+        let m = h.metrics().unwrap();
+        assert!(
+            m.packed_prefill_batches_total >= 1,
+            "4 concurrent subagents must pack prefill into shared batches"
+        );
+        assert_eq!(m.running_seqs, 0);
         assert_eq!(m.kv.pages_pinned, 0);
         assert_eq!(m.kv.pages_private, 0);
         runner.shutdown_and_join();
