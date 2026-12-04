@@ -179,6 +179,17 @@ pub trait ContinuousBatchBackend: Send + 'static {
         None
     }
 
+    /// Returns `true` when this backend uses the Qwen4 (`qwen4moe`) chat template, anti-injection
+    /// encoding, and `<think>` / `<tool_call>` parser.
+    fn is_qwen4_chat(&self) -> bool {
+        false
+    }
+
+    /// Returns a thread-safe `QwenTokenizer` for parallel Qwen4 anti-injection chat encoding.
+    fn thread_safe_qwen4_tokenizer(&self) -> Option<Arc<crate::tokenizer::QwenTokenizer>> {
+        None
+    }
+
     fn encode_text(&self, text: &str) -> Vec<u32>;
     fn is_eog(&self, token_id: u32) -> bool;
     fn decode_token_bytes(&self, token_id: u32, out: &mut Vec<u8>);
@@ -530,6 +541,8 @@ pub struct SchedulerHandle {
     cmd_tx: mpsc::Sender<SchedulerCommand>,
     meta: Arc<BackendMetadata>,
     encoder: Option<Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>>,
+    qwen4_chat: bool,
+    qwen4_tokenizer: Option<Arc<crate::tokenizer::QwenTokenizer>>,
     next_req_id: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
 }
@@ -538,6 +551,16 @@ impl SchedulerHandle {
     #[inline]
     pub fn metadata(&self) -> &BackendMetadata {
         &self.meta
+    }
+
+    #[inline]
+    pub fn is_qwen4_chat(&self) -> bool {
+        self.qwen4_chat
+    }
+
+    #[inline]
+    pub fn qwen4_tokenizer(&self) -> Option<&crate::tokenizer::QwenTokenizer> {
+        self.qwen4_tokenizer.as_deref()
     }
 
     #[inline]
@@ -620,6 +643,8 @@ impl SchedulerRunner {
     pub fn spawn<B: ContinuousBatchBackend>(backend: B, mut cfg: SchedulerConfig) -> Self {
         let meta = backend.metadata();
         let encoder = backend.thread_safe_encoder();
+        let qwen4_chat = backend.is_qwen4_chat();
+        let qwen4_tokenizer = backend.thread_safe_qwen4_tokenizer();
         cfg.max_running_seqs = cfg.max_running_seqs.clamp(1, meta.max_slots.max(1));
         cfg.kv_config.num_pages = meta.num_kv_pages.max(1);
         cfg.prefill_chunk_tokens = cfg.prefill_chunk_tokens.clamp(KV_PAGE_SIZE, 2048);
@@ -630,6 +655,8 @@ impl SchedulerRunner {
             cmd_tx,
             meta: Arc::new(meta),
             encoder,
+            qwen4_chat,
+            qwen4_tokenizer,
             next_req_id: Arc::new(AtomicU64::new(1)),
             shutdown_flag: Arc::clone(&shutdown_flag),
         };

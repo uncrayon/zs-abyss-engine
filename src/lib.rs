@@ -11,6 +11,7 @@ pub mod quant;
 pub mod qwen38_chat;
 pub mod qwen38_engine;
 pub mod qwen4_chat;
+pub mod qwen4_engine;
 pub mod sampler;
 pub mod scheduler;
 pub mod server;

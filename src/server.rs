@@ -10,11 +10,16 @@ use crate::qwen38_chat::{
     parse_complete_output, parse_complete_output_with_tools, render_qwen38_chat_prompt,
     ChatRenderOptions, ParsedToolCall, Qwen38StreamParser, StreamEvent, ToolChoice, ToolSchemaMap,
 };
+use crate::qwen4_chat::{
+    encode_qwen4_chat_prompt, parse_complete_qwen4_output_with_tools,
+    parse_qwen4_assistant_response_ids, render_qwen4_chat_prompt, Qwen4ChatRenderOptions,
+    Qwen4StreamParser,
+};
 use crate::qwen38_engine::{
     parse_prompt_ids_file, Qwen38Engine, Qwen38GenerateOptions, StopReason,
 };
 use crate::sampler::SamplingParams;
-use crate::tokenizer::ReasoningEffort;
+use crate::tokenizer::{QwenTokenizer, ReasoningEffort};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +122,14 @@ pub trait ServerEngine {
     /// Returns `true` when this engine serves `Inkling-2-Mini` chat formatting & tool calls.
     fn is_inkling_chat(&self) -> bool {
         false
+    }
+    /// Returns `true` when this engine serves `Qwen4` (`qwen4moe`) chat formatting & tool calls.
+    fn is_qwen4_chat(&self) -> bool {
+        false
+    }
+    /// Optional `QwenTokenizer` for Qwen4 token-ID-aware anti-injection encoding & response parsing.
+    fn qwen4_tokenizer(&self) -> Option<&QwenTokenizer> {
+        None
     }
     /// Default Inkling-2-Mini `reasoning_effort` when `is_inkling_chat()` is `true`.
     fn inkling_reasoning_effort(&self) -> InklingReasoningEffort {
@@ -852,6 +865,7 @@ fn handle_chat_completions<E: ServerEngine>(
     });
 
     // Validate reasoning_effort (per-request; falls back to engine default).
+    let is_qwen4_chat = engine.is_qwen4_chat();
     let effort_val_opt = req_json
         .get("reasoning_effort")
         .or_else(|| chat_template_kwargs.and_then(|kw| kw.get("reasoning_effort")));
@@ -879,6 +893,28 @@ fn handle_chat_completions<E: ServerEngine>(
             }
         }
         engine.reasoning_effort()
+    } else if is_qwen4_chat {
+        if let Some(effort_val) = effort_val_opt {
+            if effort_val.is_null() {
+                ReasoningEffort::Default
+            } else if let Some(effort_str) = effort_val.as_str() {
+                match ReasoningEffort::validate_qwen4_api_str(effort_str) {
+                    Ok(eff) => eff,
+                    Err(msg) => {
+                        return write_openai_error(out, 400, &msg, Some("reasoning_effort"));
+                    }
+                }
+            } else {
+                return write_openai_error(
+                    out,
+                    400,
+                    "reasoning_effort must be a string",
+                    Some("reasoning_effort"),
+                );
+            }
+        } else {
+            ReasoningEffort::Default
+        }
     } else if let Some(effort_val) = effort_val_opt {
         if effort_val.is_null() {
             engine.reasoning_effort()
@@ -1047,30 +1083,69 @@ fn handle_chat_completions<E: ServerEngine>(
         );
     }
 
-    let render_opts = ChatRenderOptions {
-        reasoning_effort: req_effort,
-        enable_thinking,
-        preserve_thinking,
-        tool_choice: tool_choice.clone(),
-        add_vision_id,
-    };
+    let (prompt_str, starts_in_thinking, has_image) = if is_qwen4_chat {
+        let effective_effort =
+            if req_effort == ReasoningEffort::Default && enable_thinking.is_none() {
+                engine.reasoning_effort()
+            } else {
+                req_effort
+            };
+        let q4_opts = Qwen4ChatRenderOptions {
+            reasoning_effort: effective_effort,
+            enable_thinking,
+            preserve_thinking,
+            tool_choice: tool_choice.clone(),
+            add_generation_prompt: true,
+        };
+        if let Some(tok) = engine.qwen4_tokenizer() {
+            let encoded = match encode_qwen4_chat_prompt(tok, messages, tools, &q4_opts) {
+                Ok(e) => e,
+                Err(msg) => return write_openai_error(out, 400, &msg, Some("messages")),
+            };
+            bench_opts.prompt_ids_override = Some(encoded.tokens);
+            (encoded.prompt, encoded.starts_in_thinking, encoded.has_image)
+        } else {
+            let rendered = match render_qwen4_chat_prompt(messages, tools, &q4_opts) {
+                Ok(r) => r,
+                Err(msg) => return write_openai_error(out, 400, &msg, Some("messages")),
+            };
+            (
+                rendered.prompt,
+                rendered.starts_in_thinking,
+                rendered.has_image,
+            )
+        }
+    } else {
+        let render_opts = ChatRenderOptions {
+            reasoning_effort: req_effort,
+            enable_thinking,
+            preserve_thinking,
+            tool_choice: tool_choice.clone(),
+            add_vision_id,
+        };
 
-    let rendered = match render_qwen38_chat_prompt(messages, tools, &render_opts) {
-        Ok(r) => r,
-        Err(msg) => return write_openai_error(out, 400, &msg, Some("messages")),
+        let rendered = match render_qwen38_chat_prompt(messages, tools, &render_opts) {
+            Ok(r) => r,
+            Err(msg) => return write_openai_error(out, 400, &msg, Some("messages")),
+        };
+        (
+            rendered.prompt,
+            rendered.starts_in_thinking,
+            rendered.has_image,
+        )
     };
 
     let schemas = ToolSchemaMap::from_tools(tools);
     let tools_enabled = tools.map(|t| !t.is_empty()).unwrap_or(false)
         && tool_choice != ToolChoice::None;
 
-    let synth_rgb = if rendered.has_image {
+    let synth_rgb = if has_image {
         Some(vec![0.3f32; 64 * 64 * 3])
     } else {
         None
     };
 
-    let mut gen_req = GenerationRequest::new(&rendered.prompt, max_tokens);
+    let mut gen_req = GenerationRequest::new(&prompt_str, max_tokens);
     gen_req.use_chat_template = false;
     gen_req.stop_on_eos = true;
     if let Some(ref rgb) = synth_rgb {
@@ -1087,12 +1162,22 @@ fn handle_chat_completions<E: ServerEngine>(
         out.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
         let _ = out.flush();
 
-        let mut parser = Qwen38StreamParser::new(
-            rendered.starts_in_thinking,
-            &schemas,
-            &call_id_prefix,
-        )
-        .with_parse_tool_calls(tools_enabled);
+        let mut q38_parser = if !is_qwen4_chat {
+            Some(
+                Qwen38StreamParser::new(starts_in_thinking, &schemas, &call_id_prefix)
+                    .with_parse_tool_calls(tools_enabled),
+            )
+        } else {
+            None
+        };
+        let mut q4_parser = if is_qwen4_chat {
+            Some(
+                Qwen4StreamParser::new(starts_in_thinking, &schemas, &call_id_prefix)
+                    .with_parse_tool_calls(tools_enabled),
+            )
+        } else {
+            None
+        };
         let mut sent_role = false;
         let mut emitted_tool_calls = false;
         let mut events_buf: Vec<StreamEvent> = Vec::with_capacity(4);
@@ -1109,7 +1194,11 @@ fn handle_chat_completions<E: ServerEngine>(
                     sent_role = true;
                 }
 
-                parser.push(piece, &mut events_buf);
+                if let Some(ref mut p4) = q4_parser {
+                    p4.push(piece, &mut events_buf);
+                } else if let Some(ref mut p38) = q38_parser {
+                    p38.push(piece, &mut events_buf);
+                }
                 for ev in events_buf.drain(..) {
                     emit_sse_event(
                         out,
@@ -1147,7 +1236,11 @@ fn handle_chat_completions<E: ServerEngine>(
         }
 
         // Flush remaining buffered text or completed tool call from parser (NEVER re-sending prior chunks).
-        parser.finish(&mut events_buf);
+        if let Some(ref mut p4) = q4_parser {
+            p4.finish(&mut events_buf);
+        } else if let Some(ref mut p38) = q38_parser {
+            p38.finish(&mut events_buf);
+        }
         for ev in events_buf.drain(..) {
             emit_sse_event(
                 out,
@@ -1184,13 +1277,34 @@ fn handle_chat_completions<E: ServerEngine>(
         out.flush().map_err(|e| e.to_string())
     } else {
         let gen_out = engine.generate_streaming_server(&gen_req, &bench_opts, &mut |_, _| {})?;
-        let parsed = parse_complete_output_with_tools(
-            &gen_out.text,
-            rendered.starts_in_thinking,
-            tools_enabled,
-            &schemas,
-            &call_id_prefix,
-        );
+        let parsed = if is_qwen4_chat {
+            if let Some(tok) = engine.qwen4_tokenizer() {
+                parse_qwen4_assistant_response_ids(
+                    &gen_out.tokens,
+                    tok,
+                    starts_in_thinking,
+                    tools_enabled,
+                    &schemas,
+                    &call_id_prefix,
+                )
+            } else {
+                parse_complete_qwen4_output_with_tools(
+                    &gen_out.text,
+                    starts_in_thinking,
+                    tools_enabled,
+                    &schemas,
+                    &call_id_prefix,
+                )
+            }
+        } else {
+            parse_complete_output_with_tools(
+                &gen_out.text,
+                starts_in_thinking,
+                tools_enabled,
+                &schemas,
+                &call_id_prefix,
+            )
+        };
         let finish_reason =
             resolve_finish_reason(!parsed.tool_calls.is_empty(), gen_out.stop_reason);
 

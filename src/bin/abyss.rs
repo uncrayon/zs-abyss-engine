@@ -6,8 +6,9 @@ use abyss::inkling_engine::{InklingEngine, InklingEngineConfig};
 use abyss::paged_kv::RadixKvConfig;
 use abyss::quant::KvCacheType;
 use abyss::qwen38_engine::{parse_prompt_ids_file, Qwen38Engine, Qwen38EngineConfig};
+use abyss::qwen4_engine::{Qwen4Engine, Qwen4EngineConfig};
 use abyss::scheduler::SchedulerConfig;
-use abyss::server::{run_server, run_server_engine, ServerConfig};
+use abyss::server::{run_server, run_server_engine, BenchRequestOptions, ServerConfig};
 use abyss::serving::run_concurrent_server;
 use abyss::tokenizer::ReasoningEffort;
 use std::env;
@@ -18,6 +19,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineChoice {
     Auto,
+    Qwen4,
     Inkling,
     FlashNext,
     V2,
@@ -56,6 +58,14 @@ fn main() {
     let mut ple_in_ram = env::var("ABYSS_PLE_IN_RAM")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let mut ple_nvme = env::var("ABYSS_QWEN4_PLE_NVME")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut qwen4_slabs = env::var("ABYSS_QWEN4_SLABS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut cli_mtp_enabled: Option<bool> = None;
+    let mut cli_mtp_steps: Option<usize> = None;
     let mut dn_state_is_f16 = env::var("ABYSS_DN_STATE_F16")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -64,6 +74,7 @@ fn main() {
     let mut engine_choice = match env::var("ABYSS_ENGINE").as_deref() {
         Ok("legacy") => EngineChoice::Legacy,
         Ok("v2") | Ok("qwen38") => EngineChoice::V2,
+        Ok("qwen4") | Ok("qwen4moe") => EngineChoice::Qwen4,
         Ok("flash-next") | Ok("flash_next") | Ok("qwen4exp") => EngineChoice::FlashNext,
         Ok("inkling") | Ok("inkling2") | Ok("inkling2_loop") | Ok("inkling-2") => {
             EngineChoice::Inkling
@@ -101,7 +112,7 @@ fn main() {
                     };
                 }
             }
-            "--kv-type" | "-ctk" | "-ctv" => {
+            "--kv-type" | "--kv" | "-ctk" | "-ctv" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.kv_type = KvCacheType::from_str(v).expect("invalid --kv-type");
@@ -192,6 +203,7 @@ fn main() {
                     engine_choice = match v.trim().to_ascii_lowercase().as_str() {
                         "legacy" => EngineChoice::Legacy,
                         "v2" | "qwen38" => EngineChoice::V2,
+                        "qwen4" | "qwen4moe" => EngineChoice::Qwen4,
                         "flash-next" | "flash_next" | "qwen4exp" => EngineChoice::FlashNext,
                         "inkling" | "inkling2" | "inkling2_loop" | "inkling-2" => {
                             EngineChoice::Inkling
@@ -199,6 +211,26 @@ fn main() {
                         _ => EngineChoice::Auto,
                     };
                 }
+            }
+            "--mtp" => {
+                cli_mtp_enabled = Some(true);
+            }
+            "--no-mtp" => {
+                cli_mtp_enabled = Some(false);
+            }
+            "--mtp-steps" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if let Ok(k) = v.parse::<usize>() {
+                        cli_mtp_steps = Some(k.clamp(1, 4));
+                    }
+                }
+            }
+            "--ple-nvme" => {
+                ple_nvme = true;
+            }
+            "--slabs" => {
+                qwen4_slabs = true;
             }
             "--ple-in-ram" => {
                 ple_in_ram = true;
@@ -358,10 +390,14 @@ fn main() {
     let resolved_engine = match engine_choice {
         EngineChoice::Legacy => EngineChoice::Legacy,
         EngineChoice::V2 => EngineChoice::V2,
+        EngineChoice::Qwen4 => EngineChoice::Qwen4,
         EngineChoice::FlashNext => EngineChoice::FlashNext,
         EngineChoice::Inkling => EngineChoice::Inkling,
         EngineChoice::Auto => {
-            if InklingEngine::can_handle_paths(&cfg.model_path, cfg.kv_type, cfg.device_id) {
+            if Qwen4Engine::can_handle_paths(&cfg.model_path, cfg.kv_type, cfg.device_id) {
+                EngineChoice::Qwen4
+            } else if InklingEngine::can_handle_paths(&cfg.model_path, cfg.kv_type, cfg.device_id)
+            {
                 EngineChoice::Inkling
             } else if FlashNextEngine::can_handle_paths(
                 &cfg.model_path,
@@ -381,6 +417,198 @@ fn main() {
             }
         }
     };
+
+    if resolved_engine == EngineChoice::Qwen4 {
+        let mut q4_cfg = Qwen4EngineConfig::new(cfg.model_path.clone());
+        q4_cfg.kv_type = cfg.kv_type;
+        q4_cfg.ctx_size = if ctx_size_explicit {
+            cfg.ctx_size
+        } else {
+            32_768
+        };
+        q4_cfg.sampling = cfg.sampling;
+        if let Some(k) = cli_top_k {
+            q4_cfg.top_k = k;
+        }
+        if let Some(rp) = cli_repeat_penalty {
+            q4_cfg.repeat_penalty = rp;
+        }
+        q4_cfg.seed = cfg.seed;
+        q4_cfg.aliases = cfg.aliases.clone();
+        if let Some(ref eff_str) = raw_reasoning_effort {
+            match ReasoningEffort::validate_qwen4_api_str(eff_str) {
+                Ok(e) => q4_cfg.reasoning_effort = e,
+                Err(msg) => {
+                    eprintln!("error: {}", msg);
+                    std::process::exit(1);
+                }
+            }
+        }
+        q4_cfg.dn_state_is_f16 = dn_state_is_f16;
+        q4_cfg.residency.use_slabs = qwen4_slabs;
+        q4_cfg.residency.ple_nvme = ple_nvme;
+        q4_cfg.residency.ple_in_ram = ple_in_ram;
+        q4_cfg.device_id = cfg.device_id;
+        if let Some(en) = cli_mtp_enabled {
+            q4_cfg.mtp_enabled = en;
+        }
+        if cli_no_draft {
+            q4_cfg.mtp_enabled = false;
+        }
+        if let Some(k) = cli_mtp_steps {
+            q4_cfg.mtp_steps = k;
+        }
+        if serve_mode {
+            q4_cfg.paged_serve_mode = true;
+            q4_cfg.max_seqs = cli_max_seqs;
+            q4_cfg.kv_pool_gb = cli_kv_pool_gb.unwrap_or(8.0);
+        }
+
+        if let Some(ref ppl_path) = ppl_file {
+            let eval_ctx = ppl_ctx.unwrap_or(if ctx_size_explicit { cfg.ctx_size } else { 512 });
+            if !ctx_size_explicit || q4_cfg.ctx_size < eval_ctx {
+                q4_cfg.ctx_size = eval_ctx;
+            }
+            q4_cfg.mtp_enabled = false;
+            let mut engine = match Qwen4Engine::load(q4_cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("error loading Qwen4Engine: {}", err);
+                    std::process::exit(1);
+                }
+            };
+            let text = fs::read_to_string(ppl_path).unwrap_or_else(|e| {
+                eprintln!("error reading --ppl file '{}': {}", ppl_path.display(), e);
+                std::process::exit(1);
+            });
+            if let Err(err) = engine.eval_perplexity(&text, eval_ctx, ppl_chunks) {
+                eprintln!("error computing perplexity: {}", err);
+                std::process::exit(1);
+            }
+            return;
+        }
+
+        let mut engine = match Qwen4Engine::load(q4_cfg) {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("error loading Qwen4Engine: {}", err);
+                std::process::exit(1);
+            }
+        };
+
+        if serve_mode {
+            let ram_ckpt_bytes = if let Some(gb) = cli_ram_checkpoint_gb {
+                (gb * (1024.0 * 1024.0 * 1024.0)) as usize
+            } else if cache_ram_explicit {
+                cfg.cache_ram_mib.saturating_mul(1024 * 1024)
+            } else {
+                3 * 1024 * 1024 * 1024
+            };
+            let sched_cfg = SchedulerConfig {
+                max_running_seqs: engine.target_max_slots(),
+                prefill_chunk_tokens: cli_prefill_chunk,
+                kv_config: RadixKvConfig {
+                    num_pages: engine.target_num_kv_pages(),
+                    short_leaf_ttl: Duration::from_secs(cli_cache_idle_ttl_secs),
+                    deep_branch_ttl: Duration::from_secs(cli_cache_idle_ttl_secs.saturating_mul(3)),
+                    ram_checkpoint_max_bytes: ram_ckpt_bytes,
+                    ..RadixKvConfig::default()
+                },
+                ..SchedulerConfig::default()
+            };
+            if let Err(e) = run_concurrent_server(engine, &srv_cfg, sched_cfg) {
+                eprintln!("server error: {}", e);
+                std::process::exit(1);
+            }
+            return;
+        }
+
+        let prompt_ids_path = bench_prompt_ids
+            .or_else(|| env::var_os("ABYSS_BENCH_PROMPT_IDS").map(PathBuf::from));
+        let prompt_ids = prompt_ids_path.map(|p| match parse_prompt_ids_file(&p) {
+            Ok(ids) => ids,
+            Err(err) => {
+                eprintln!("error loading prompt IDs: {}", err);
+                std::process::exit(1);
+            }
+        });
+
+        let mut req = GenerationRequest::new(&prompt, n_predict);
+        if prompt_ids.is_some() {
+            req.use_chat_template = false;
+            req.stop_on_eos = false;
+        } else {
+            req.use_chat_template = use_chat_template;
+        }
+        let bench_opts = BenchRequestOptions {
+            prompt_ids_override: prompt_ids,
+            no_draft: cli_no_draft || !engine.cfg.mtp_enabled,
+            ..Default::default()
+        };
+
+        let out = match engine.generate_streaming(&req, &bench_opts, &mut |_, _| {}) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("generation failed: {}", err);
+                std::process::exit(1);
+            }
+        };
+        println!("{}", out.text);
+        if print_token_ids {
+            eprintln!("[tokens] {:?}", out.tokens);
+        }
+        let pp_tps = if out.prefill_ms > 0.0 {
+            out.prompt_tokens as f64 / (out.prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let tok_per_step = if out.steps > 0 {
+            out.tokens.len().saturating_sub(1) as f64 / out.steps as f64
+        } else {
+            0.0
+        };
+        if out.draft_n > 0 {
+            eprintln!(
+                "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} accept={}/{} ({:.1}%, {:.2} tok/step) | draft={:.1}ms target={:.1}ms finish={:.1}ms | mtp_steps={} T={:.2}",
+                engine.cfg.kv_type.as_str(),
+                if engine.hip_graph_enabled() { "on" } else { "off" },
+                out.prompt_tokens,
+                out.cached_tokens,
+                out.prefill_ms,
+                pp_tps,
+                out.tokens.len(),
+                out.decode_ms,
+                out.tok_per_sec,
+                out.steps,
+                out.draft_n_accepted,
+                out.draft_n,
+                out.acceptance_rate * 100.0,
+                tok_per_step,
+                out.draft_ms,
+                out.target_ms,
+                out.finish_ms,
+                engine.cfg.mtp_steps,
+                engine.cfg.sampling.temperature,
+            );
+        } else {
+            eprintln!(
+                "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} target={:.1}ms | T={:.2}",
+                engine.cfg.kv_type.as_str(),
+                if engine.hip_graph_enabled() { "on" } else { "off" },
+                out.prompt_tokens,
+                out.cached_tokens,
+                out.prefill_ms,
+                pp_tps,
+                out.tokens.len(),
+                out.decode_ms,
+                out.tok_per_sec,
+                out.steps,
+                out.target_ms,
+                engine.cfg.sampling.temperature,
+            );
+        }
+        return;
+    }
 
     if resolved_engine == EngineChoice::Inkling {
         let mut ink_cfg =

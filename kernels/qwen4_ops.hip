@@ -3231,6 +3231,8 @@ void k_ple_gate_and_norm(
     __shared__ float s_k[8];
     __shared__ float s_q[8];
     __shared__ float s_v[8];
+    __shared__ float s_dot[8];
+    __shared__ float s_gate[2];
 
     if (n_embd == 2048) {
         // Register-cached single load pass: 8 floats/thread for k, q, v -> 3x less DRAM traffic!
@@ -3278,24 +3280,24 @@ void k_ple_gate_and_norm(
             dot = fmaf(kn, qn, dot);
         }
         dot = wave32_sum(dot);
-        if (lane == 0) s_k[wave] = dot;
+        if (lane == 0) s_dot[wave] = dot;
         __syncthreads();
 
         if (wave == 0) {
-            float td = wave32_sum((lane < 8) ? s_k[lane] : 0.0f);
+            float td = wave32_sum((lane < 8) ? s_dot[lane] : 0.0f);
             if (lane == 0) {
                 const float s    = td * rsqrtf(2048.0f);
                 const float sgn  = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
                 const float mag  = sqrtf(fmaxf(fabsf(s), 1e-6f));
                 const float gate = sigmoid_f32(sgn * mag);
-                s_k[0] = gate;
-                s_q[0] = rsqrtf((sum_v2 * gate * gate) * (1.0f / 2048.0f) + eps);
+                s_gate[0] = gate;
+                s_gate[1] = rsqrtf((sum_v2 * gate * gate) * (1.0f / 2048.0f) + eps);
             }
         }
         __syncthreads();
 
-        const float gate      = s_k[0];
-        const float inv_gated = s_q[0];
+        const float gate      = s_gate[0];
+        const float inv_gated = s_gate[1];
         float* g_dst = gated_out + mc_off;
         float* n_dst = norm_out + mc_off;
 
@@ -3347,24 +3349,24 @@ void k_ple_gate_and_norm(
         dot = fmaf(kn, qn, dot);
     }
     dot = wave32_sum(dot);
-    if (lane == 0) s_k[wave] = dot;
+    if (lane == 0) s_dot[wave] = dot;
     __syncthreads();
 
     if (wave == 0) {
-        float td = wave32_sum((lane < 8) ? s_k[lane] : 0.0f);
+        float td = wave32_sum((lane < 8) ? s_dot[lane] : 0.0f);
         if (lane == 0) {
             const float s    = td * rsqrtf(float(n_embd));
             const float sgn  = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
             const float mag  = sqrtf(fmaxf(fabsf(s), 1e-6f));
             const float gate = sigmoid_f32(sgn * mag);
-            s_k[0] = gate;
-            s_q[0] = rsqrtf((sum_v2 * gate * gate) / float(n_embd) + eps);
+            s_gate[0] = gate;
+            s_gate[1] = rsqrtf((sum_v2 * gate * gate) / float(n_embd) + eps);
         }
     }
     __syncthreads();
 
-    const float gate      = s_k[0];
-    const float inv_gated = s_q[0];
+    const float gate      = s_gate[0];
+    const float inv_gated = s_gate[1];
     float* g_dst = gated_out + mc_off;
     float* n_dst = norm_out + mc_off;
 
@@ -3545,11 +3547,10 @@ __global__ __launch_bounds__(256)
 void k_dn_conv1d_prefill_tiled(
     const float* __restrict__ qkv,
     const float* __restrict__ conv_w,
-    float* __restrict__ conv_hist,
+    const float* __restrict__ conv_hist,
     float* __restrict__ conv_out,
     int conv_dim,
-    int T,
-    int n_t_tiles
+    int T
 ) {
     const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (ch >= conv_dim) return;
@@ -3579,12 +3580,20 @@ void k_dn_conv1d_prefill_tiled(
         h1 = h2;
         h2 = x;
     }
+}
 
-    if (static_cast<int>(blockIdx.y) == n_t_tiles - 1) {
-        conv_hist[size_t(0) * conv_dim + ch] = h0;
-        conv_hist[size_t(1) * conv_dim + ch] = h1;
-        conv_hist[size_t(2) * conv_dim + ch] = h2;
-    }
+__global__ __launch_bounds__(256)
+void k_dn_conv1d_hist_tail(
+    float* __restrict__ conv_hist,
+    const float* __restrict__ qkv,
+    int conv_dim,
+    int T
+) {
+    const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (ch >= conv_dim) return;
+    conv_hist[size_t(0) * conv_dim + ch] = qkv[size_t(T - 3) * conv_dim + ch];
+    conv_hist[size_t(1) * conv_dim + ch] = qkv[size_t(T - 2) * conv_dim + ch];
+    conv_hist[size_t(2) * conv_dim + ch] = qkv[size_t(T - 1) * conv_dim + ch];
 }
 
 __global__ __launch_bounds__(256)
@@ -6799,7 +6808,9 @@ int qwen4m_hc_mix_q8_1(
             : (down_is_native ? align_up_256(size_t(M) * size_t(hc_dim >> 5) * sizeof(qwen4_block_q8_1_t)) : 0u);
 
         const size_t avail_tail = (ws_tot > sz_xn + sz_xnq8) ? (ws_tot - sz_xn - sz_xnq8) : 0u;
-        int split_k = (M == 1) ? 16 : 8;
+        // Fixed split_k=8 across all M=1..8 guarantees bit-identical lo_part / inj_part / q8_1_group
+        // between M=1 serial decode and M=2..8 MTP speculative verification (0 INT8 rounding-cliff flips!).
+        int split_k = 8;
         while (split_k > 1) {
             const size_t need_lo  = align_up_256(size_t(M) * size_t(split_k) * size_t(hc_lr) * sizeof(float));
             const size_t need_inj = has_inj ? align_up_256(size_t(M) * size_t(split_k) * 4u * sizeof(float)) : 0u;
@@ -7441,7 +7452,14 @@ int qwen4m_deltanet_conv1d_prefill(
         hipLaunchKernelGGL(
             k_dn_conv1d_prefill_tiled,
             dim3((conv_dim + 255) / 256, n_t_tiles), dim3(256), 0, st,
-            qkv_mixed, conv_w, conv_hist, conv_out, conv_dim, T, n_t_tiles);
+            qkv_mixed, conv_w, conv_hist, conv_out, conv_dim, T);
+        int rc = static_cast<int>(hipGetLastError());
+        if (rc != 0) return rc;
+        // Separate race-free conv_hist update after all tiled blocks finish reading conv_hist (T > 32 >= 3).
+        hipLaunchKernelGGL(
+            k_dn_conv1d_hist_tail,
+            dim3((conv_dim + 255) / 256), dim3(256), 0, st,
+            conv_hist, qkv_mixed, conv_dim, T);
     }
     return static_cast<int>(hipGetLastError());
 }

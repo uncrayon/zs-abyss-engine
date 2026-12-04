@@ -15,6 +15,11 @@ use crate::qwen38_chat::{
     parse_complete_output_with_tools, render_qwen38_chat_prompt, ChatRenderOptions,
     ParsedToolCall, Qwen38StreamParser, StreamEvent, ToolChoice, ToolSchemaMap,
 };
+use crate::qwen4_chat::{
+    encode_qwen4_chat_prompt, parse_complete_qwen4_output_with_tools,
+    parse_qwen4_assistant_response_ids, render_qwen4_chat_prompt, Qwen4ChatRenderOptions,
+    Qwen4StreamParser,
+};
 use crate::qwen38_engine::parse_prompt_ids_file;
 use crate::sampler::ExtendedSamplingParams;
 use crate::scheduler::{
@@ -26,7 +31,7 @@ use crate::server::{
     unix_timestamp_secs, write_json_response, write_openai_error, HttpReadError, ServerConfig,
     ServerStopReason,
 };
-use crate::tokenizer::ReasoningEffort;
+use crate::tokenizer::{ReasoningEffort, Utf8StreamDecoder};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -616,6 +621,7 @@ fn handle_concurrent_chat_completions(
     });
 
     // Validate reasoning_effort
+    let is_qwen4_chat = st.sched.is_qwen4_chat();
     let effort_val_opt = req_json
         .get("reasoning_effort")
         .or_else(|| chat_template_kwargs.and_then(|kw| kw.get("reasoning_effort")));
@@ -643,6 +649,28 @@ fn handle_concurrent_chat_completions(
             }
         }
         meta.reasoning_effort
+    } else if is_qwen4_chat {
+        if let Some(effort_val) = effort_val_opt {
+            if effort_val.is_null() {
+                ReasoningEffort::Default
+            } else if let Some(effort_str) = effort_val.as_str() {
+                match ReasoningEffort::validate_qwen4_api_str(effort_str) {
+                    Ok(eff) => eff,
+                    Err(msg) => {
+                        return write_openai_error(sock, 400, &msg, Some("reasoning_effort"));
+                    }
+                }
+            } else {
+                return write_openai_error(
+                    sock,
+                    400,
+                    "reasoning_effort must be a string",
+                    Some("reasoning_effort"),
+                );
+            }
+        } else {
+            ReasoningEffort::Default
+        }
     } else if let Some(effort_val) = effort_val_opt {
         if effort_val.is_null() {
             meta.reasoning_effort
@@ -832,29 +860,66 @@ fn handle_concurrent_chat_completions(
         );
     }
 
-    let render_opts = ChatRenderOptions {
-        reasoning_effort: req_effort,
-        enable_thinking,
-        preserve_thinking,
-        tool_choice: tool_choice.clone(),
-        add_vision_id,
-    };
-    let rendered = match render_qwen38_chat_prompt(messages, tools, &render_opts) {
-        Ok(r) => r,
-        Err(msg) => return write_openai_error(sock, 400, &msg, Some("messages")),
+    let (prompt_tokens, prompt_text, sys_prefix_toks, starts_in_thinking) = if is_qwen4_chat {
+        let effective_effort =
+            if req_effort == ReasoningEffort::Default && enable_thinking.is_none() {
+                meta.reasoning_effort
+            } else {
+                req_effort
+            };
+        let q4_opts = Qwen4ChatRenderOptions {
+            reasoning_effort: effective_effort,
+            enable_thinking,
+            preserve_thinking,
+            tool_choice: tool_choice.clone(),
+            add_generation_prompt: true,
+        };
+        if let Some(tok) = st.sched.qwen4_tokenizer() {
+            let encoded = match encode_qwen4_chat_prompt(tok, messages, tools, &q4_opts) {
+                Ok(e) => e,
+                Err(msg) => return write_openai_error(sock, 400, &msg, Some("messages")),
+            };
+            (
+                encoded.tokens,
+                encoded.prompt,
+                encoded.system_prefix_tokens,
+                encoded.starts_in_thinking,
+            )
+        } else {
+            let rendered = match render_qwen4_chat_prompt(messages, tools, &q4_opts) {
+                Ok(r) => r,
+                Err(msg) => return write_openai_error(sock, 400, &msg, Some("messages")),
+            };
+            let (toks, sys_toks) =
+                prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
+            (toks, rendered.prompt, sys_toks, rendered.starts_in_thinking)
+        }
+    } else {
+        let render_opts = ChatRenderOptions {
+            reasoning_effort: req_effort,
+            enable_thinking,
+            preserve_thinking,
+            tool_choice: tool_choice.clone(),
+            add_vision_id,
+        };
+        let rendered = match render_qwen38_chat_prompt(messages, tools, &render_opts) {
+            Ok(r) => r,
+            Err(msg) => return write_openai_error(sock, 400, &msg, Some("messages")),
+        };
+        let (toks, sys_toks) =
+            prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
+        (toks, rendered.prompt, sys_toks, rendered.starts_in_thinking)
     };
     let schemas = ToolSchemaMap::from_tools(tools);
     let tools_enabled =
         tools.map(|t| !t.is_empty()).unwrap_or(false) && tool_choice != ToolChoice::None;
 
-    let (prompt_tokens, sys_prefix_toks) =
-        prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
     let req_id = st.sched.alloc_req_id();
     let (tx, rx) = mpsc::channel();
     let sreq = ScheduledRequest::new(
         req_id,
         prompt_tokens,
-        rendered.prompt,
+        prompt_text,
         sys_prefix_toks,
         max_tokens,
         true,
@@ -877,7 +942,7 @@ fn handle_concurrent_chat_completions(
         &call_id_prefix,
         created,
         model_name,
-        rendered.starts_in_thinking,
+        starts_in_thinking,
         tools_enabled,
         &schemas,
         is_stream,
@@ -1059,8 +1124,25 @@ fn deliver_qwen_chat_response(
         }
         let _ = sock.flush();
 
-        let mut parser = Qwen38StreamParser::new(starts_in_thinking, schemas, call_id_prefix)
-            .with_parse_tool_calls(tools_enabled);
+        let is_qwen4 = st.sched.is_qwen4_chat();
+        let qwen4_tok = st.sched.qwen4_tokenizer();
+        let mut q38_parser = if !is_qwen4 {
+            Some(
+                Qwen38StreamParser::new(starts_in_thinking, schemas, call_id_prefix)
+                    .with_parse_tool_calls(tools_enabled),
+            )
+        } else {
+            None
+        };
+        let mut q4_parser = if is_qwen4 {
+            Some(
+                Qwen4StreamParser::new(starts_in_thinking, schemas, call_id_prefix)
+                    .with_parse_tool_calls(tools_enabled),
+            )
+        } else {
+            None
+        };
+        let mut q4_utf8 = Utf8StreamDecoder::new();
         let mut sent_role = false;
         let mut emitted_tool_calls = false;
         let mut events_buf: Vec<StreamEvent> = Vec::with_capacity(4);
@@ -1079,7 +1161,15 @@ fn deliver_qwen_chat_response(
                         }
                         sent_role = true;
                     }
-                    parser.push(&piece, &mut events_buf);
+                    if let Some(ref mut p4) = q4_parser {
+                        if let Some(tok) = qwen4_tok {
+                            p4.push_token(token_id, tok, &mut q4_utf8, &mut events_buf);
+                        } else {
+                            p4.push(&piece, &mut events_buf);
+                        }
+                    } else if let Some(ref mut p38) = q38_parser {
+                        p38.push(&piece, &mut events_buf);
+                    }
                     for ev in events_buf.drain(..) {
                         if emit_qwen_chat_sse(
                             sock,
@@ -1122,7 +1212,15 @@ fn deliver_qwen_chat_response(
             );
             let _ = sock.write_all(role_chunk.as_bytes());
         }
-        parser.finish(&mut events_buf);
+        if let Some(ref mut p4) = q4_parser {
+            if qwen4_tok.is_some() {
+                p4.finish_tokens(&mut q4_utf8, &mut events_buf);
+            } else {
+                p4.finish(&mut events_buf);
+            }
+        } else if let Some(ref mut p38) = q38_parser {
+            p38.finish(&mut events_buf);
+        }
         for ev in events_buf.drain(..) {
             let _ = emit_qwen_chat_sse(
                 sock,
@@ -1158,13 +1256,34 @@ fn deliver_qwen_chat_response(
             Err(Some(err)) => return write_openai_error(sock, 500, &err, None),
             Err(None) => return Ok(()),
         };
-        let parsed = parse_complete_output_with_tools(
-            &summary.full_text,
-            starts_in_thinking,
-            tools_enabled,
-            schemas,
-            call_id_prefix,
-        );
+        let parsed = if st.sched.is_qwen4_chat() {
+            if let Some(tok) = st.sched.qwen4_tokenizer() {
+                parse_qwen4_assistant_response_ids(
+                    &summary.tokens,
+                    tok,
+                    starts_in_thinking,
+                    tools_enabled,
+                    schemas,
+                    call_id_prefix,
+                )
+            } else {
+                parse_complete_qwen4_output_with_tools(
+                    &summary.full_text,
+                    starts_in_thinking,
+                    tools_enabled,
+                    schemas,
+                    call_id_prefix,
+                )
+            }
+        } else {
+            parse_complete_output_with_tools(
+                &summary.full_text,
+                starts_in_thinking,
+                tools_enabled,
+                schemas,
+                call_id_prefix,
+            )
+        };
         let finish_reason =
             resolve_finish_reason(!parsed.tool_calls.is_empty(), summary.stop_reason);
         let reasoning_field = parsed
@@ -1783,6 +1902,7 @@ fn handle_concurrent_responses(
         None => ToolChoice::Auto,
     };
 
+    let is_qwen4_chat = st.sched.is_qwen4_chat();
     let effort_val_opt = req_json
         .get("reasoning")
         .and_then(|r| r.get("effort"))
@@ -1804,6 +1924,26 @@ fn handle_concurrent_responses(
             }
         }
         meta.reasoning_effort
+    } else if is_qwen4_chat {
+        if let Some(ev) = effort_val_opt {
+            if ev.is_null() {
+                meta.reasoning_effort
+            } else if let Some(es) = ev.as_str() {
+                match ReasoningEffort::validate_qwen4_api_str(es) {
+                    Ok(eff) => eff,
+                    Err(msg) => return write_openai_error(sock, 400, &msg, Some("reasoning.effort")),
+                }
+            } else {
+                return write_openai_error(
+                    sock,
+                    400,
+                    "reasoning.effort must be a string",
+                    Some("reasoning.effort"),
+                );
+            }
+        } else {
+            meta.reasoning_effort
+        }
     } else if let Some(ev) = effort_val_opt {
         if let Some(es) = ev.as_str() {
             match ReasoningEffort::validate_api_str(es) {
@@ -1851,7 +1991,7 @@ fn handle_concurrent_responses(
     let stop_sequences = extract_stop_sequences(req_json.get("stop"));
     let session_key = extract_session_key(&req_json);
 
-    let (rendered_prompt, system_prefix_bytes, starts_in_thinking, schemas, tools_enabled) =
+    let (prompt_tokens, rendered_prompt, sys_prefix_toks, starts_in_thinking, schemas, tools_enabled) =
         if meta.is_inkling_chat {
             let ink_tools: Option<&[JsonValue]> = if tool_choice == ToolChoice::None {
                 None
@@ -1868,13 +2008,57 @@ fn handle_concurrent_responses(
                 Ok(r) => r,
                 Err(msg) => return write_openai_error(sock, 400, &msg, Some("input")),
             };
+            let (toks, sys_toks) =
+                prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
             (
+                toks,
                 rendered.prompt,
-                rendered.system_prefix_bytes,
+                sys_toks,
                 false,
                 ToolSchemaMap::default(),
                 ink_tools.map(|t| !t.is_empty()).unwrap_or(false),
             )
+        } else if is_qwen4_chat {
+            let tools_slice = tools.as_deref();
+            let q4_opts = Qwen4ChatRenderOptions {
+                reasoning_effort: req_effort,
+                enable_thinking: None,
+                preserve_thinking: Some(true),
+                tool_choice: tool_choice.clone(),
+                add_generation_prompt: true,
+            };
+            let schemas = ToolSchemaMap::from_tools(tools_slice);
+            let enabled = tools_slice.map(|t| !t.is_empty()).unwrap_or(false)
+                && tool_choice != ToolChoice::None;
+            if let Some(tok) = st.sched.qwen4_tokenizer() {
+                let encoded = match encode_qwen4_chat_prompt(tok, &messages, tools_slice, &q4_opts) {
+                    Ok(e) => e,
+                    Err(msg) => return write_openai_error(sock, 400, &msg, Some("input")),
+                };
+                (
+                    encoded.tokens,
+                    encoded.prompt,
+                    encoded.system_prefix_tokens,
+                    encoded.starts_in_thinking,
+                    schemas,
+                    enabled,
+                )
+            } else {
+                let rendered = match render_qwen4_chat_prompt(&messages, tools_slice, &q4_opts) {
+                    Ok(r) => r,
+                    Err(msg) => return write_openai_error(sock, 400, &msg, Some("input")),
+                };
+                let (toks, sys_toks) =
+                    prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
+                (
+                    toks,
+                    rendered.prompt,
+                    sys_toks,
+                    rendered.starts_in_thinking,
+                    schemas,
+                    enabled,
+                )
+            }
         } else {
             let tools_slice = tools.as_deref();
             let render_opts = ChatRenderOptions {
@@ -1891,17 +2075,18 @@ fn handle_concurrent_responses(
             let schemas = ToolSchemaMap::from_tools(tools_slice);
             let enabled = tools_slice.map(|t| !t.is_empty()).unwrap_or(false)
                 && tool_choice != ToolChoice::None;
+            let (toks, sys_toks) =
+                prepare_prompt_tokens(&st.sched, &rendered.prompt, rendered.system_prefix_bytes);
             (
+                toks,
                 rendered.prompt,
-                rendered.system_prefix_bytes,
+                sys_toks,
                 rendered.starts_in_thinking,
                 schemas,
                 enabled,
             )
         };
 
-    let (prompt_tokens, sys_prefix_toks) =
-        prepare_prompt_tokens(&st.sched, &rendered_prompt, system_prefix_bytes);
     let req_id = st.sched.alloc_req_id();
     let (tx, rx) = mpsc::channel();
     let sreq = ScheduledRequest::new(
@@ -1953,7 +2138,17 @@ fn handle_concurrent_responses(
         } else {
             None
         };
-        let mut qwen_parser = if !meta.is_inkling_chat {
+        let qwen4_tok = st.sched.qwen4_tokenizer();
+        let mut qwen4_parser = if is_qwen4_chat {
+            Some(
+                Qwen4StreamParser::new(starts_in_thinking, &schemas, &call_id_prefix)
+                    .with_parse_tool_calls(tools_enabled),
+            )
+        } else {
+            None
+        };
+        let mut qwen4_utf8 = Utf8StreamDecoder::new();
+        let mut qwen_parser = if !meta.is_inkling_chat && !is_qwen4_chat {
             Some(
                 Qwen38StreamParser::new(starts_in_thinking, &schemas, &call_id_prefix)
                     .with_parse_tool_calls(tools_enabled),
@@ -1970,7 +2165,7 @@ fn handle_concurrent_responses(
 
         let summary = loop {
             match recv_event_with_disconnect_watch(&rx, Some(sock)) {
-                Ok(StreamEventMsg::Token { piece, .. }) => {
+                Ok(StreamEventMsg::Token { piece, token_id }) => {
                     let mut deltas: Vec<(Option<String>, Option<String>, Option<NormalizedToolCall>)> =
                         Vec::new();
                     if let Some(ref mut ip) = ink_parser {
@@ -1979,6 +2174,27 @@ fn handle_concurrent_responses(
                                 InklingStreamEvent::Reasoning(r) => deltas.push((Some(r), None, None)),
                                 InklingStreamEvent::Content(c) => deltas.push((None, Some(c), None)),
                                 InklingStreamEvent::ToolCall(tc) => deltas.push((
+                                    None,
+                                    None,
+                                    Some(NormalizedToolCall {
+                                        id: tc.id,
+                                        name: tc.name,
+                                        arguments: tc.arguments,
+                                    }),
+                                )),
+                            }
+                        }
+                    } else if let Some(ref mut p4) = qwen4_parser {
+                        if let Some(tok) = qwen4_tok {
+                            p4.push_token(token_id, tok, &mut qwen4_utf8, &mut qwen_events);
+                        } else {
+                            p4.push(&piece, &mut qwen_events);
+                        }
+                        for ev in qwen_events.drain(..) {
+                            match ev {
+                                StreamEvent::Reasoning(r) => deltas.push((Some(r), None, None)),
+                                StreamEvent::Content(c) => deltas.push((None, Some(c), None)),
+                                StreamEvent::ToolCall(tc) => deltas.push((
                                     None,
                                     None,
                                     Some(NormalizedToolCall {
@@ -2123,6 +2339,33 @@ fn handle_concurrent_responses(
                     }
                 }
             }
+        } else if let Some(ref mut p4) = qwen4_parser {
+            if qwen4_tok.is_some() {
+                p4.finish_tokens(&mut qwen4_utf8, &mut qwen_events);
+            } else {
+                p4.finish(&mut qwen_events);
+            }
+            for ev in qwen_events.drain(..) {
+                match ev {
+                    StreamEvent::Reasoning(r) => acc_reasoning.push_str(&r),
+                    StreamEvent::Content(c) => {
+                        acc_content.push_str(&c);
+                        let delta_ev = format!(
+                            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"{}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{}\"}}\n\n",
+                            msg_item_id,
+                            json_escape(&c)
+                        );
+                        let _ = sock.write_all(delta_ev.as_bytes());
+                    }
+                    StreamEvent::ToolCall(tc) => {
+                        acc_tool_calls.push(NormalizedToolCall {
+                            id: tc.id,
+                            name: tc.name,
+                            arguments: tc.arguments,
+                        });
+                    }
+                }
+            }
         } else if let Some(ref mut qp) = qwen_parser {
             qp.finish(&mut qwen_events);
             for ev in qwen_events.drain(..) {
@@ -2195,6 +2438,38 @@ fn handle_concurrent_responses(
         };
         let turn = if meta.is_inkling_chat {
             let parsed = parse_inkling_output(&summary.full_text, &call_id_prefix);
+            NormalizedAssistantTurn {
+                reasoning: parsed.reasoning_content,
+                content: parsed.content,
+                tool_calls: parsed
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| NormalizedToolCall {
+                        id: tc.id,
+                        name: tc.name,
+                        arguments: tc.arguments,
+                    })
+                    .collect(),
+            }
+        } else if is_qwen4_chat {
+            let parsed = if let Some(tok) = st.sched.qwen4_tokenizer() {
+                parse_qwen4_assistant_response_ids(
+                    &summary.tokens,
+                    tok,
+                    starts_in_thinking,
+                    tools_enabled,
+                    &schemas,
+                    &call_id_prefix,
+                )
+            } else {
+                parse_complete_qwen4_output_with_tools(
+                    &summary.full_text,
+                    starts_in_thinking,
+                    tools_enabled,
+                    &schemas,
+                    &call_id_prefix,
+                )
+            };
             NormalizedAssistantTurn {
                 reasoning: parsed.reasoning_content,
                 content: parsed.content,

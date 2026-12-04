@@ -47,6 +47,7 @@ fn main() {
         ("inkling_turbo4", false),
         ("qwen4_ops", true),
         ("qwen4_turbo4", false),
+        ("qwen4_q8_moe", true),
     ];
     for (kernel, _) in kernels {
         println!("cargo:rerun-if-changed=kernels/{kernel}.hip");
@@ -65,6 +66,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/inkling_turbo4.h");
     println!("cargo:rerun-if-changed=kernels/qwen4_ops.h");
     println!("cargo:rerun-if-changed=kernels/qwen4_turbo4.h");
+    println!("cargo:rerun-if-changed=kernels/qwen4_q8_moe.h");
     println!("cargo:rerun-if-env-changed=ABYSS_GPU_ARCH");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ABYSS_FORCE_CPU");
