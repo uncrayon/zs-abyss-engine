@@ -171,6 +171,51 @@ extern "C" {
         stream: Qwen4mStream,
     ) -> i32;
 
+    pub fn qwen4m_hc_combine_and_mix_q8_1(
+        res_hc: *mut f32,
+        prev_block_out_opt: *const f32,
+        prev_inject_w_opt: *const f32,
+        w_norm: *const f32,
+        w_down: *const c_void,
+        down_type: i32,
+        w_up: *const c_void,
+        up_type: i32,
+        w_inject_opt: *const c_void,
+        inject_type: i32,
+        mixed_out: *mut f32,
+        mixed_q8_out: *mut c_void,
+        q8_out_fmt: i32,
+        inject_w_out_opt: *mut f32,
+        workspace: *mut c_void,
+        m: i32,
+        hc: i32,
+        n_embd: i32,
+        hc_lr: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_hc_combine_and_output_mix(
+        res_hc: *mut f32,
+        prev_block_out_opt: *const f32,
+        prev_inject_w_opt: *const f32,
+        w_norm: *const f32,
+        w_down: *const c_void,
+        down_type: i32,
+        w_up: *const c_void,
+        up_type: i32,
+        out_embd: *mut f32,
+        out_q8_opt: *mut c_void,
+        q8_out_fmt: i32,
+        workspace: *mut c_void,
+        m: i32,
+        hc: i32,
+        n_embd: i32,
+        hc_lr: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
     // 2. GPU-Resident Token Embedding Gather + GPU PLE Hash/Gather + Layer-1 PLE Forward
     pub fn qwen4m_token_embd_gather(
         tok_embd: *const c_void,
@@ -365,6 +410,23 @@ extern "C" {
         stream: Qwen4mStream,
     ) -> i32;
 
+    pub fn qwen4m_deltanet_decode_pingpong(
+        conv_out: *const f32,
+        z_gate: *const f32,
+        alpha_raw: *const f32,
+        beta_raw: *const f32,
+        ssm_dt_bias: *const f32,
+        ssm_a: *const f32,
+        ssm_norm_w: *const f32,
+        state_in: *const c_void,
+        state_out: *mut c_void,
+        state_is_f16: i32,
+        core_out: *mut f32,
+        m: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
     pub fn qwen4m_deltanet_decode_batched(
         conv_out: *const f32,
         z_gate: *const f32,
@@ -442,6 +504,14 @@ extern "C" {
         k_idx_tail: *mut f32,
         k_idx_raw_in: *const f32,
         base_pos: i32,
+        accepted_len: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_qsa_idx_tail_commit_graph(
+        k_idx_tail: *mut f32,
+        k_idx_raw_in: *const f32,
+        d_pos: *const i32,
         accepted_len: i32,
         stream: Qwen4mStream,
     ) -> i32;
@@ -525,6 +595,65 @@ extern "C" {
         workspace_opt: *mut c_void,
         workspace_bytes: usize,
         kv_type: i32,
+        d_pos: *const i32,
+        top_k_blocks: i32,
+        use_sparse: i32,
+        fixed_n_splits: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_qsa_prep_and_store_verify_graph(
+        q_full: *const f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        pos_4d: *const i32,
+        q_rot_out: *mut f32,
+        gate_out: *mut f32,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        q_idx_in: *const f32,
+        k_idx_raw_in: *const f32,
+        idx_q_norm_w: *const f32,
+        idx_k_norm_w: *const f32,
+        q_idx_rot_out: *mut f32,
+        k_idx_pooled_cache: *mut c_void,
+        k_idx_tail: *mut f32,
+        kv_type: i32,
+        idx_kv_type: i32,
+        m: i32,
+        d_pos: *const i32,
+        eps: f32,
+        update_tail: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_qsa_indexer_topk_verify_graph(
+        q_idx_rot: *const f32,
+        k_idx_pooled_cache: *const c_void,
+        out_selected_blocks: *mut i32,
+        out_n_selected: *mut i32,
+        workspace: *mut c_void,
+        idx_kv_type: i32,
+        m: i32,
+        d_pos: *const i32,
+        top_k_blocks: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_qsa_sparse_attn_verify_graph(
+        q_rot: *const f32,
+        gate_opt: *const f32,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        selected_blocks_opt: *const i32,
+        n_selected_opt: *const i32,
+        attn_out: *mut f32,
+        workspace_opt: *mut c_void,
+        workspace_bytes: usize,
+        kv_type: i32,
+        m: i32,
         d_pos: *const i32,
         top_k_blocks: i32,
         use_sparse: i32,
@@ -726,6 +855,38 @@ extern "C" {
         stream: Qwen4mStream,
     ) -> i32;
 
+    // 7. High-BW BF16 GEMV/WMMA (Indexer + Router) & Fused Wave32 BF16 MoE Router
+    pub fn qwen4m_gemm_bf16(
+        w_bf16: *const c_void,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        add_residual: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_moe_router_topk_bf16(
+        x: *const f32,
+        gate_inp_bf16: *const c_void,
+        out_expert_ids: *mut i32,
+        out_expert_weights: *mut f32,
+        out_unique_experts: *mut i32,
+        out_offsets: *mut i32,
+        out_pair_tokens: *mut i32,
+        out_pair_slots: *mut i32,
+        out_n_unique: *mut i32,
+        workspace: *mut c_void,
+        m: i32,
+        k: i32,
+        n_experts: i32,
+        top_k: i32,
+        norm_topk_prob: i32,
+        weights_scale: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
     // ========================================================================
     // kernels/qwen4_turbo4.h (12 symbols)
     // ========================================================================
@@ -821,6 +982,45 @@ extern "C" {
         workspace_opt: *mut c_void,
         workspace_bytes: usize,
         d_pos: *const i32,
+        top_k_blocks: i32,
+        use_sparse: i32,
+        fixed_n_splits: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_turbo4_qsa_prep_and_store_verify_graph(
+        q_full: *const f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        pos_4d: *const i32,
+        tq_params: *const f32,
+        q_rot_out: *mut f32,
+        q_proj_out: *mut f32,
+        gate_out: *mut f32,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        d_pos: *const i32,
+        m: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_turbo4_qsa_sparse_attn_verify_graph(
+        q_rot: *const f32,
+        q_proj: *const f32,
+        gate_opt: *const f32,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        selected_blocks_opt: *const i32,
+        n_selected_opt: *const i32,
+        tq_params: *const f32,
+        attn_out: *mut f32,
+        workspace_opt: *mut c_void,
+        workspace_bytes: usize,
+        d_pos: *const i32,
+        m: i32,
         top_k_blocks: i32,
         use_sparse: i32,
         fixed_n_splits: i32,
@@ -1031,6 +1231,60 @@ extern "C" {
         w_output_q8_0: *const c_void,
         x_q8_group: *const c_void,
         out_logits: *mut f32,
+        m: i32,
+        v: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_q4_0_matrix_bytes(n: i32, k: i32) -> usize;
+    pub fn qwen4m_lm_head_argmax_q4_workspace_bytes(m: i32) -> usize;
+
+    pub fn qwen4m_shexp_gate_up_swiglu_q8_decode(
+        w_gate_q8_0: *const c_void,
+        w_up_q8_0: *const c_void,
+        x_q8_group: *const c_void,
+        tmp_gate_f32: *mut f32,
+        tmp_up_f32: *mut f32,
+        out_q8_group: *mut c_void,
+        m: i32,
+        n_ff: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_moe_down_shexp_m1_fused_q8_0(
+        w_down_exps: *const c_void,
+        h_q8_group_in: *const c_void,
+        topk_w: *const f32,
+        topk_ids: *const i32,
+        x_opt: *const f32,
+        w_shexp_gate_opt: *const c_void,
+        shexp_gate_type: i32,
+        w_down_shexp_q8_0_opt: *const c_void,
+        shexp_h_q8_group_opt: *const c_void,
+        out: *mut f32,
+        accum: i32,
+        n_out: i32,
+        n_ff: i32,
+        n_experts: i32,
+        top_k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_requant_q8_0_to_q4_0(
+        w_q8_0: *const c_void,
+        w_q4_0_out: *mut c_void,
+        n: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_lm_head_argmax_q4_0(
+        w_output_q4_0: *const c_void,
+        x_q8_group: *const c_void,
+        out_argmax_ids: *mut u32,
+        workspace: *mut c_void,
         m: i32,
         v: i32,
         k: i32,

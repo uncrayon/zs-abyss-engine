@@ -228,6 +228,74 @@ int qwen4m_moe_down_accum_q8_0_prefill(
     qwen4m_stream_t stream
 );
 
+// Byte size of an [N, K] raw GGUF Q4_0 matrix (18 bytes per 32-element block).
+size_t qwen4m_q4_0_matrix_bytes(int N, int K);
+
+// Workspace bytes for qwen4m_lm_head_argmax_q4_0 (M * 160 * 8 bytes).
+size_t qwen4m_lm_head_argmax_q4_workspace_bytes(int M);
+
+// High-CU Split-K=4 Q8_0 Shared-Expert Gate+Up+SwiGLU -> q8_1_group (M = 1..8).
+// Launches 64 WGs (16 x 4) for N_ff=512 (100% CU saturation on 40-CU gfx1151) and
+// uses identical 4-split reduction order across M=1..8 for 100% bit-exactness!
+// tmp_gate_f32 and tmp_up_f32 must each hold at least M * 4 * N_ff floats.
+int qwen4m_shexp_gate_up_swiglu_q8_decode(
+    const void* w_gate_q8_0,
+    const void* w_up_q8_0,
+    const void* x_q8_group,
+    float* tmp_gate_f32,
+    float* tmp_up_f32,
+    void* out_q8_group,
+    int M,
+    int N_ff,
+    int K,
+    qwen4m_stream_t stream
+);
+
+// M == 1 Single-Launch Fused Q8_0 Routed MoE Down + Optional Fused Q8_0 Shared-Expert Down!
+// Eliminates all 40 separate shexp_down launches & shexp_out DRAM traffic at M == 1 while
+// maintaining 100% IEEE-754 bit-exactness with M >= 2 grouped MoE + shexp_down + reduce!
+int qwen4m_moe_down_shexp_m1_fused_q8_0(
+    const void* w_down_exps,
+    const void* h_q8_group_in,
+    const float* topk_w,
+    const int32_t* topk_ids,
+    const float* x_opt,
+    const void* w_shexp_gate_opt,
+    int shexp_gate_type,
+    const void* w_down_shexp_q8_0_opt,
+    const void* shexp_h_q8_group_opt,
+    float* out,
+    int accum,
+    int N_out,
+    int N_ff,
+    int n_experts,
+    int top_k,
+    qwen4m_stream_t stream
+);
+
+// Fast GPU load-time requantization of raw GGUF Q8_0 [N, K] -> raw GGUF Q4_0 [N, K]
+// (~4 ms for 248,320 x 2048 LM head on gfx1151; used for lossless MTP draft-only LM head!).
+int qwen4m_requant_q8_0_to_q4_0(
+    const void* w_q8_0,
+    void* w_q4_0_out,
+    int N,
+    int K,
+    qwen4m_stream_t stream
+);
+
+// Peak-BW persistent Q4_0 x q8_1_group LM-head fused argmax (M = 1..4, K <= 2048).
+// Consumes the exact q8_1_group emitted by output_hc (0 extra quantize, 0 logits write!).
+int qwen4m_lm_head_argmax_q4_0(
+    const void* w_output_q4_0,
+    const void* x_q8_group,
+    uint32_t* out_argmax_ids,
+    void* workspace,
+    int M,
+    int V,
+    int K,
+    qwen4m_stream_t stream
+);
+
 // ============================================================================
 // 4. Peak-BW Q8_0 LM-Head Full Logits (M = 1..16 sudot4; M > 24 INT8 WMMA)
 // ============================================================================

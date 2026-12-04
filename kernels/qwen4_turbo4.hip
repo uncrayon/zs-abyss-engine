@@ -1719,16 +1719,10 @@ int qwen4m_turbo4_qsa_sparse_attn(
         return static_cast<int>(hipGetLastError());
     }
 
-    const int eff_blks = use_sparse ? (top_k_blocks + 1) : ((max_kv_len + 3) / 4);
-
-    int n_splits = 1;
+    // Deterministic M-independent Split-K policy: guarantees 128/128 bit-exact M=1 == MTP K=1..4!
     const size_t req_ws = qwen4m_turbo4_attn_workspace_bytes(M);
-    if (workspace_opt != nullptr && workspace_bytes >= req_ws && eff_blks >= 32) {
-        const int target_wgs = 64;
-        const int want       = (target_wgs + (2 * M) - 1) / (2 * M);
-        const int by_work    = eff_blks / 16;
-        n_splits = min(TQ_MAX_SPLITS, max(1, min(want, by_work)));
-    }
+    const bool has_ws   = (workspace_opt != nullptr && workspace_bytes >= req_ws);
+    const int n_splits  = has_ws ? 16 : 1;
 
     if (n_splits <= 1) {
         if (use_sparse) {
@@ -1885,6 +1879,135 @@ int qwen4m_turbo4_qsa_sparse_attn_graph(
 
     hipLaunchKernelGGL(k_q4m_qsa_turbo4_splitk_reduce,
         dim3(TQ_Q_HEADS, 1), dim3(32), 0, st,
+        part_o, part_ml, gate_opt, tq_params, attn_out, fixed_n_splits);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4m_turbo4_qsa_prep_and_store_verify_graph(
+    const float* q_full,
+    const float* k_in,
+    const float* v_in,
+    const float* q_norm_w,
+    const float* k_norm_w,
+    const int32_t* pos_4d,
+    const float* tq_params,
+    float* q_rot_out,
+    float* q_proj_out,
+    float* gate_out,
+    void* k_cache,
+    void* v_cache,
+    const int32_t* d_pos,
+    int M,
+    float eps,
+    qwen4m_stream_t stream
+) {
+    if (!d_pos || M <= 0 || M > 8 || !q_full || !k_in || !v_in || !q_norm_w || !k_norm_w ||
+        !tq_params || !q_rot_out || !q_proj_out || !gate_out || !k_cache || !v_cache) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+
+    // 1. Deinterleave [Q|gate], Q-norm, IMRoPE, WHT rotate (reads *d_pos + m)
+    hipLaunchKernelGGL((k_q4m_q_prep_rot_turbo4<false>),
+        dim3(M, TQ_Q_HEADS / 4), dim3(128), 0, st,
+        q_full, q_norm_w, pos_4d, tq_params, q_rot_out, gate_out, M, 0, d_pos, eps);
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    // 2. QJL projection S @ q_rot_out -> q_proj_out (n_q_rows = M * 16)
+    const size_t n_q_rows = size_t(M) * TQ_Q_HEADS;
+    if (n_q_rows <= 64) {
+        hipLaunchKernelGGL((k_q4m_turbo4_project_s<8>),
+            dim3(static_cast<unsigned int>((n_q_rows + 7) / 8), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    } else {
+        hipLaunchKernelGGL((k_q4m_turbo4_project_s<16>),
+            dim3(static_cast<unsigned int>((n_q_rows + 15) / 16), TQ_DIM / 32), dim3(256), 0, st,
+            q_rot_out, tq_params + TQ_PARAM_S, q_proj_out, n_q_rows);
+    }
+    e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    // 3. Encode K (3-bit + QJL) & V (4-bit) packets for 2 KV heads (reads *d_pos + m)
+    hipLaunchKernelGGL((k_q4m_kv_encode_turbo4<false, false>),
+        dim3(M), dim3(64), 0, st,
+        k_in, v_in, k_norm_w, pos_4d, tq_params,
+        static_cast<uint8_t*>(k_cache), static_cast<uint8_t*>(v_cache),
+        M, 0, d_pos, eps);
+    return static_cast<int>(hipGetLastError());
+}
+
+int qwen4m_turbo4_qsa_sparse_attn_verify_graph(
+    const float* q_rot,
+    const float* q_proj,
+    const float* gate_opt,
+    const void* k_cache,
+    const void* v_cache,
+    const int32_t* selected_blocks_opt,
+    const int32_t* n_selected_opt,
+    const float* tq_params,
+    float* attn_out,
+    void* workspace_opt,
+    size_t workspace_bytes,
+    const int32_t* d_pos,
+    int M,
+    int top_k_blocks,
+    int use_sparse,
+    int fixed_n_splits,
+    qwen4m_stream_t stream
+) {
+    if (!d_pos || M <= 0 || M > 8 || top_k_blocks <= 0 || fixed_n_splits <= 0 ||
+        fixed_n_splits > TQ_MAX_SPLITS || !q_rot || !q_proj || !k_cache || !v_cache ||
+        !tq_params || !attn_out) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const bool sparse = (use_sparse != 0);
+    if (sparse && (!selected_blocks_opt || !n_selected_opt)) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const auto* kc = static_cast<const uint8_t*>(k_cache);
+    const auto* vc = static_cast<const uint8_t*>(v_cache);
+
+    if (fixed_n_splits <= 1) {
+        if (sparse) {
+            hipLaunchKernelGGL((k_q4m_qsa_turbo4_attn<true, false>),
+                dim3(TQ_KV_HEADS, M, 1), dim3(256), 0, st,
+                q_rot, q_proj, gate_opt, kc, vc, selected_blocks_opt, n_selected_opt,
+                tq_params, attn_out, nullptr, nullptr, 0, d_pos, top_k_blocks, 1);
+        } else {
+            hipLaunchKernelGGL((k_q4m_qsa_turbo4_attn<false, false>),
+                dim3(TQ_KV_HEADS, M, 1), dim3(256), 0, st,
+                q_rot, q_proj, gate_opt, kc, vc, nullptr, nullptr,
+                tq_params, attn_out, nullptr, nullptr, 0, d_pos, top_k_blocks, 1);
+        }
+        return static_cast<int>(hipGetLastError());
+    }
+
+    const size_t req_ws = qwen4m_turbo4_attn_workspace_bytes(M);
+    if (!workspace_opt || workspace_bytes < req_ws) {
+        return static_cast<int>(hipErrorInvalidValue);
+    }
+    const size_t part_o_bytes = align_up_256(size_t(M) * TQ_Q_HEADS * fixed_n_splits * TQ_DIM * sizeof(float));
+    float*  part_o  = static_cast<float*>(workspace_opt);
+    float2* part_ml = reinterpret_cast<float2*>(static_cast<uint8_t*>(workspace_opt) + part_o_bytes);
+
+    if (sparse) {
+        hipLaunchKernelGGL((k_q4m_qsa_turbo4_attn<true, true>),
+            dim3(TQ_KV_HEADS, M, fixed_n_splits), dim3(256), 0, st,
+            q_rot, q_proj, gate_opt, kc, vc, selected_blocks_opt, n_selected_opt,
+            tq_params, nullptr, part_o, part_ml, 0, d_pos, top_k_blocks, fixed_n_splits);
+    } else {
+        hipLaunchKernelGGL((k_q4m_qsa_turbo4_attn<false, true>),
+            dim3(TQ_KV_HEADS, M, fixed_n_splits), dim3(256), 0, st,
+            q_rot, q_proj, gate_opt, kc, vc, nullptr, nullptr,
+            tq_params, nullptr, part_o, part_ml, 0, d_pos, top_k_blocks, fixed_n_splits);
+    }
+    hipError_t e = hipGetLastError();
+    if (e != hipSuccess) return static_cast<int>(e);
+
+    hipLaunchKernelGGL(k_q4m_qsa_turbo4_splitk_reduce,
+        dim3(TQ_Q_HEADS, M), dim3(32), 0, st,
         part_o, part_ml, gate_opt, tq_params, attn_out, fixed_n_splits);
     return static_cast<int>(hipGetLastError());
 }
@@ -2059,15 +2182,10 @@ int qwen4m_turbo4_qsa_sparse_attn_paged(
         return static_cast<int>(hipGetLastError());
     }
 
-    const int eff_blks = use_sparse ? (top_k_blocks + 1) : ((max_kv_len + 3) / 4);
-    int n_splits = 1;
+    // Deterministic M-independent Split-K policy: guarantees bit-exact M=1 == M=2..8!
     const size_t req_ws = qwen4m_turbo4_attn_workspace_bytes(M);
-    if (workspace_opt != nullptr && workspace_bytes >= req_ws && eff_blks >= 32) {
-        const int target_wgs = 64;
-        const int want       = (target_wgs + (2 * M) - 1) / (2 * M);
-        const int by_work    = eff_blks / 16;
-        n_splits = min(TQ_MAX_SPLITS, max(1, min(want, by_work)));
-    }
+    const bool has_ws   = (workspace_opt != nullptr && workspace_bytes >= req_ws);
+    const int n_splits  = has_ws ? 16 : 1;
 
     if (n_splits <= 1) {
         if (use_sparse) {

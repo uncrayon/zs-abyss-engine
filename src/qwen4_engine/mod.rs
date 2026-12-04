@@ -805,10 +805,16 @@ impl Qwen4Engine {
                     format!("zero-copy({} chunks)", residency_summary.registered_chunk_count)
                 },
                 residency_summary.gpu_ple,
-                if mtp.is_some() && cfg.mtp_enabled {
-                    format!("native-1L(K={})", cfg.mtp_steps)
-                } else if mtp.is_some() {
-                    "loaded(disabled)".to_string()
+                if let Some(ref m) = mtp {
+                    if cfg.mtp_enabled {
+                        format!(
+                            "native-1L(K={}, draft_lm={})",
+                            cfg.mtp_steps,
+                            if m.draft_lm_is_q4() { "q4_0" } else { "full" }
+                        )
+                    } else {
+                        "loaded(disabled)".to_string()
+                    }
                 } else {
                     "none".to_string()
                 },

@@ -35,9 +35,9 @@ use crate::qwen4_engine::residency::Qwen4Weights;
 #[cfg(abyss_rocm)]
 use crate::qwen4_engine::target::{
     align_up_256, copy_h2d_sync, dispatch_gemm, dispatch_lm_head, dispatch_moe_block,
-    dispatch_qsa_qkv, kv_codes_for, kv_slot_bytes_for, launch_hc_mix, launch_output_hc_mix,
-    select_hc_q8_target_for_dense, wants_fast32_q8_1, HcQ8Target, MoeScratch,
-    DEFAULT_PREFILL_CHUNK,
+    dispatch_qsa_qkv, kv_codes_for, kv_slot_bytes_for, launch_hc_combine_and_mix,
+    launch_hc_combine_and_output_mix, launch_hc_mix, select_hc_q8_target_for_dense,
+    wants_fast32_q8_1, HcQ8Target, MoeScratch,
 };
 #[cfg(abyss_rocm)]
 use crate::quant::GgmlType;
@@ -140,7 +140,7 @@ pub struct Qwen4MtpExecutor {
     d_h_proj: DeviceBuf<f32>,
     d_res_hc: DeviceBuf<f32>,
     d_mixed: DeviceBuf<f32>,
-    d_inject_w: DeviceBuf<f32>,
+    d_inject_w: [DeviceBuf<f32>; 2],
     d_block_out: DeviceBuf<f32>,
     d_x_q8_group: DeviceBuf<u8>,
     d_x_q8_fast32: DeviceBuf<u8>,
@@ -188,7 +188,8 @@ pub struct Qwen4MtpExecutor {
     d_shexp_pair_slots: DeviceBuf<i32>,
     d_shexp_n_unique: DeviceBuf<i32>,
 
-    // LM Head scratch (M = 1)
+    // LM Head scratch (M = 1) + optional draft-only Q4_0 LM head (~273 MiB, lossless!)
+    d_draft_lm_q4: Option<DeviceBuf<u8>>,
     d_logits: DeviceBuf<f32>,
     d_argmax_id: DeviceBuf<u32>,
     d_argmax_val: DeviceBuf<f32>,
@@ -213,11 +214,12 @@ impl Qwen4MtpExecutor {
         let max_slots = ctx_size.max(64);
         let max_idx_blocks = max_slots.div_ceil(4).max(1);
 
+        let default_prefill_chunk = if ctx_size <= 32768 { 2048 } else { 1024 };
         let prefill_cap = std::env::var("ABYSS_QWEN4_PREFILL_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_PREFILL_CHUNK)
-            .clamp(32, 1024);
+            .unwrap_or(default_prefill_chunk)
+            .clamp(32, 2048);
 
         let graphs_enabled = std::env::var("ABYSS_QWEN4_NO_GRAPH")
             .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
@@ -303,7 +305,10 @@ impl Qwen4MtpExecutor {
         let d_h_proj = DeviceBuf::<f32>::alloc(prefill_cap * hc_dim)?;
         let d_res_hc = DeviceBuf::<f32>::alloc(prefill_cap * hc_dim)?;
         let d_mixed = DeviceBuf::<f32>::alloc(prefill_cap * embd)?;
-        let d_inject_w = DeviceBuf::<f32>::alloc(prefill_cap * hc_count)?;
+        let d_inject_w = [
+            DeviceBuf::<f32>::alloc(prefill_cap * hc_count)?,
+            DeviceBuf::<f32>::alloc(prefill_cap * hc_count)?,
+        ];
         let d_block_out = DeviceBuf::<f32>::alloc(prefill_cap * embd)?;
         let d_x_q8_group = DeviceBuf::<u8>::alloc((prefill_cap * q8_grp_row).max(256))?;
         let d_x_q8_fast32 = DeviceBuf::<u8>::alloc((prefill_cap * q8_f32_row).max(256))?;
@@ -379,8 +384,9 @@ impl Qwen4MtpExecutor {
         let d_moe_h_q8_fast32 = DeviceBuf::<u8>::alloc(moe_h_f32_q8_bytes.max(256))?;
         let d_moe_down_ws = DeviceBuf::<u8>::alloc(moe_down_ws_bytes.max(256))?;
         let d_shexp_h_q8_group = DeviceBuf::<u8>::alloc(shexp_grp_bytes.max(256))?;
-        let d_shexp_gate_f32 = DeviceBuf::<f32>::alloc(prefill_cap * shexp_ff)?;
-        let d_shexp_up_f32 = DeviceBuf::<f32>::alloc(prefill_cap * shexp_ff)?;
+        // Split-K=4 shared-expert decode requires at least 4 * MAX_VERIFY_M (32) rows.
+        let d_shexp_gate_f32 = DeviceBuf::<f32>::alloc(prefill_cap.max(32) * shexp_ff)?;
+        let d_shexp_up_f32 = DeviceBuf::<f32>::alloc(prefill_cap.max(32) * shexp_ff)?;
         let d_shexp_h_f32 = DeviceBuf::<f32>::alloc(prefill_cap * shexp_ff)?;
         let d_shexp_h_q8_fast32 = DeviceBuf::<u8>::alloc(shexp_f32_q8_bytes.max(256))?;
         let d_shexp_out = DeviceBuf::<f32>::alloc(prefill_cap * embd)?;
@@ -403,8 +409,38 @@ impl Qwen4MtpExecutor {
         let mut d_shexp_pair_slots = DeviceBuf::<i32>::alloc(prefill_cap)?;
         copy_h2d_sync(&mut d_shexp_pair_slots, &ps_host, stream)?;
 
+        // Draft-only Q4_0 LM head (~273 MiB, GPU-requantized in ~4ms from Q8_0 output.weight).
+        // Used ONLY for greedy MTP drafting (!need_logits); target verification stays 100% Q8_0.
+        let draft_lm_q4_enabled = std::env::var("ABYSS_QWEN4_MTP_DRAFT_LM_Q4")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let d_draft_lm_q4 = if draft_lm_q4_enabled
+            && weights.output_weight.dtype == GgmlType::Q8_0
+            && (embd & 127) == 0
+            && embd <= 2048
+        {
+            let bytes = unsafe { qwen4m_q4_0_matrix_bytes(vocab as i32, embd as i32) };
+            let buf = DeviceBuf::<u8>::alloc(bytes.max(256))?;
+            hip_check(
+                unsafe {
+                    qwen4m_requant_q8_0_to_q4_0(
+                        weights.output_weight.dev_ptr,
+                        buf.as_ptr() as *mut c_void,
+                        vocab as i32,
+                        embd as i32,
+                        stream.raw(),
+                    )
+                },
+                "qwen4m_requant_q8_0_to_q4_0(mtp draft lm_head)",
+            )?;
+            Some(buf)
+        } else {
+            None
+        };
+
         let lm_ws_bytes = unsafe {
             qwen38_lm_head_argmax_workspace_bytes(1, vocab as i32)
+                .max(qwen4m_lm_head_argmax_q4_workspace_bytes(1))
                 .max(qwen4_lm_head_workspace_bytes(1, vocab as i32))
                 .max(qwen4_native_lm_head_workspace_bytes(1, vocab as i32))
         };
@@ -512,11 +548,16 @@ impl Qwen4MtpExecutor {
             d_shexp_pair_tokens,
             d_shexp_pair_slots,
             d_shexp_n_unique,
+            d_draft_lm_q4,
             d_logits,
             d_argmax_id,
             d_argmax_val,
             d_lm_ws,
         })
+    }
+
+    pub fn draft_lm_is_q4(&self) -> bool {
+        self.d_draft_lm_q4.is_some()
     }
 
     pub fn invalidate_graphs(&mut self) {
@@ -848,7 +889,7 @@ impl Qwen4MtpExecutor {
             attn_q8_target,
             self.d_x_q8_group.as_ptr() as *mut c_void,
             self.d_x_q8_fast32.as_ptr() as *mut c_void,
-            self.d_inject_w.as_ptr() as *mut f32,
+            self.d_inject_w[0].as_ptr() as *mut f32,
             self.d_hc_ws.as_ptr() as *mut c_void,
             m_i32,
             hc_i32,
@@ -1267,22 +1308,8 @@ impl Qwen4MtpExecutor {
             st,
             "gemm(mtp.attn_output)",
         )?;
-        hip_check(
-            unsafe {
-                qwen4m_hc_combine(
-                    self.d_res_hc.as_ptr() as *mut f32,
-                    self.d_block_out.as_ptr(),
-                    self.d_inject_w.as_ptr(),
-                    m_i32,
-                    hc_i32,
-                    embd_i32,
-                    st,
-                )
-            },
-            "qwen4m_hc_combine(mtp attn)",
-        )?;
 
-        // 6. mtp.blk.0 — FFN HC Mix + MoE + HC Combine
+        // 6. mtp.blk.0 — Fused Attn HC Combine + FFN HC Mix + MoE
         let ffn_q8_target = if mtp.moe.ffn_gate_exps.dtype == GgmlType::Q8_0
             || mtp.moe.ffn_gate_shexp.dtype == GgmlType::Q8_0
         {
@@ -1292,14 +1319,15 @@ impl Qwen4MtpExecutor {
         } else {
             HcQ8Target::None
         };
-        let (ffn_grp, ffn_f32) = launch_hc_mix(
+        let (ffn_grp, ffn_f32) = launch_hc_combine_and_mix(
             &mtp.hc_ffn,
-            self.d_res_hc.as_ptr(),
+            self.d_res_hc.as_ptr() as *mut f32,
+            Some((self.d_block_out.as_ptr(), self.d_inject_w[0].as_ptr())),
             self.d_mixed.as_ptr() as *mut f32,
             ffn_q8_target,
             self.d_x_q8_group.as_ptr() as *mut c_void,
             self.d_x_q8_fast32.as_ptr() as *mut c_void,
-            self.d_inject_w.as_ptr() as *mut f32,
+            self.d_inject_w[1].as_ptr() as *mut f32,
             self.d_hc_ws.as_ptr() as *mut c_void,
             m_i32,
             hc_i32,
@@ -1323,27 +1351,14 @@ impl Qwen4MtpExecutor {
             self.shexp_ff as i32,
             st,
         )?;
-        hip_check(
-            unsafe {
-                qwen4m_hc_combine(
-                    self.d_res_hc.as_ptr() as *mut f32,
-                    self.d_block_out.as_ptr(),
-                    self.d_inject_w.as_ptr(),
-                    m_i32,
-                    hc_i32,
-                    embd_i32,
-                    st,
-                )
-            },
-            "qwen4m_hc_combine(mtp ffn)",
-        )?;
 
-        // 7. Optional mtp.output_hc + shared LM Head (M = 1 during drafting)
+        // 7. Optional fused FFN HC Combine + mtp.output_hc + shared/Q4_0 LM Head (M = 1 during drafting)
         if need_lm_head {
             let emit_q8 = weights.output_weight.dtype == GgmlType::Q8_0;
-            let out_q8 = launch_output_hc_mix(
+            let out_q8 = launch_hc_combine_and_output_mix(
                 &mtp.output_hc,
-                self.d_res_hc.as_ptr(),
+                self.d_res_hc.as_ptr() as *mut f32,
+                Some((self.d_block_out.as_ptr(), self.d_inject_w[1].as_ptr())),
                 self.d_mixed.as_ptr() as *mut f32,
                 emit_q8,
                 self.d_x_q8_group.as_ptr() as *mut c_void,
@@ -1355,24 +1370,69 @@ impl Qwen4MtpExecutor {
                 self.eps,
                 st,
             )?;
-            let logits_ptr = if need_logits {
-                self.d_logits.as_ptr() as *mut f32
+            if !need_logits {
+                if let (Some(ref q4_w), Some(x_q8)) = (&self.d_draft_lm_q4, out_q8) {
+                    hip_check(
+                        unsafe {
+                            qwen4m_lm_head_argmax_q4_0(
+                                q4_w.as_ptr() as *const c_void,
+                                x_q8,
+                                self.d_argmax_id.as_ptr() as *mut u32,
+                                self.d_lm_ws.as_ptr() as *mut c_void,
+                                m_i32,
+                                self.vocab as i32,
+                                embd_i32,
+                                st,
+                            )
+                        },
+                        "qwen4m_lm_head_argmax_q4_0(mtp draft)",
+                    )?;
+                } else {
+                    dispatch_lm_head(
+                        &weights.output_weight,
+                        self.d_mixed.as_ptr(),
+                        out_q8,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        std::ptr::null_mut(),
+                        self.d_argmax_id.as_ptr() as *mut u32,
+                        self.d_argmax_val.as_ptr() as *mut f32,
+                        self.d_lm_ws.as_ptr() as *mut c_void,
+                        m_i32,
+                        self.vocab as i32,
+                        embd_i32,
+                        st,
+                    )?;
+                }
             } else {
-                std::ptr::null_mut()
-            };
-            dispatch_lm_head(
-                &weights.output_weight,
-                self.d_mixed.as_ptr(),
-                out_q8,
-                self.d_x_q8_group.as_ptr() as *mut c_void,
-                logits_ptr,
-                self.d_argmax_id.as_ptr() as *mut u32,
-                self.d_argmax_val.as_ptr() as *mut f32,
-                self.d_lm_ws.as_ptr() as *mut c_void,
-                m_i32,
-                self.vocab as i32,
-                embd_i32,
-                st,
+                dispatch_lm_head(
+                    &weights.output_weight,
+                    self.d_mixed.as_ptr(),
+                    out_q8,
+                    self.d_x_q8_group.as_ptr() as *mut c_void,
+                    self.d_logits.as_ptr() as *mut f32,
+                    self.d_argmax_id.as_ptr() as *mut u32,
+                    self.d_argmax_val.as_ptr() as *mut f32,
+                    self.d_lm_ws.as_ptr() as *mut c_void,
+                    m_i32,
+                    self.vocab as i32,
+                    embd_i32,
+                    st,
+                )?;
+            }
+        } else {
+            hip_check(
+                unsafe {
+                    qwen4m_hc_combine(
+                        self.d_res_hc.as_ptr() as *mut f32,
+                        self.d_block_out.as_ptr(),
+                        self.d_inject_w[1].as_ptr(),
+                        m_i32,
+                        hc_i32,
+                        embd_i32,
+                        st,
+                    )
+                },
+                "qwen4m_hc_combine(mtp ffn)",
             )?;
         }
         Ok(())
@@ -1577,7 +1637,7 @@ impl Qwen4MtpExecutor {
         }
 
         let use_sparse = (pos + 1) > (self.idx_top_k_blocks * 4 + 3);
-        let fixed_n_splits = if pos < 256 { 1 } else { 20 };
+        let fixed_n_splits = 16;
         let gkey = MtpDecodeGraphKey {
             need_logits,
             use_sparse,

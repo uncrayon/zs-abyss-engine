@@ -162,7 +162,47 @@ int qwen4m_turbo4_qsa_sparse_attn_graph(
     const int32_t* d_pos,               // device pointer to single int32_t base_pos (>= 0), M=1 fixed
     int top_k_blocks,                   // 512
     int use_sparse,                     // 0: dense causal [0..*d_pos], 1: sparse selected_blocks + tail
-    int fixed_n_splits,                 // 1..QWEN4M_TURBO4_MAX_SPLITS (e.g. 1 for <256, 20 for >=256)
+    int fixed_n_splits,                 // 1..QWEN4M_TURBO4_MAX_SPLITS (e.g. 1 for <256, 16 for >=256)
+    qwen4m_stream_t stream
+);
+
+// HIP-Graph-Safe M=2..8 Linear-Verify Device-Pos Variants (reads base_pos = *d_pos on GPU!)
+int qwen4m_turbo4_qsa_prep_and_store_verify_graph(
+    const float* q_full,    // [M, 8192] FP32
+    const float* k_in,      // [M, 512] FP32
+    const float* v_in,      // [M, 512] FP32
+    const float* q_norm_w,  // [256] FP32
+    const float* k_norm_w,  // [256] FP32
+    const int32_t* pos_4d,  // optional [M, 4]; NULL -> sequential *d_pos + m
+    const float* tq_params, // [66094] FP32
+    float* q_rot_out,       // [M, 16, 256] FP32
+    float* q_proj_out,      // [M, 16, 256] FP32
+    float* gate_out,        // [M, 16, 256] FP32
+    void* k_cache,          // [max_ctx, 2, 136] uint8_t
+    void* v_cache,          // [max_ctx, 2, 136] uint8_t
+    const int32_t* d_pos,   // device pointer to single int32_t base_pos (>= 0)
+    int M,                  // 1..8
+    float eps,              // 1e-6f
+    qwen4m_stream_t stream
+);
+
+int qwen4m_turbo4_qsa_sparse_attn_verify_graph(
+    const float* q_rot,                 // [M, 16, 256] FP32
+    const float* q_proj,                // [M, 16, 256] FP32
+    const float* gate_opt,              // optional [M, 16, 256] FP32
+    const void* k_cache,                // [max_ctx, 2, 136] uint8_t
+    const void* v_cache,                // [max_ctx, 2, 136] uint8_t
+    const int32_t* selected_blocks_opt, // optional [M, top_k_blocks]
+    const int32_t* n_selected_opt,      // optional [M]
+    const float* tq_params,             // [66094] FP32
+    float* attn_out,                    // [M, 16, 256] FP32
+    void* workspace_opt,                // Split-K scratch (required if fixed_n_splits > 1)
+    size_t workspace_bytes,
+    const int32_t* d_pos,               // device pointer to single int32_t base_pos (>= 0)
+    int M,                              // 1..8
+    int top_k_blocks,                   // 512
+    int use_sparse,                     // 0 or 1
+    int fixed_n_splits,                 // 1..QWEN4M_TURBO4_MAX_SPLITS (M-independent!)
     qwen4m_stream_t stream
 );
 

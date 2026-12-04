@@ -183,6 +183,57 @@ int qwen4m_output_hc_mix(
     qwen4m_stream_t stream
 );
 
+// Fused HC post-block combine (in-place on res_hc) + next HC pre-block mix!
+// When prev_block_out_opt != NULL && prev_inject_w_opt != NULL, updates
+//   res_hc[m, c, d] = fmaf(prev_block_out[m, d], prev_inject_w[m, c], res_hc[m, c, d])
+// in registers inside the RMSNorm kernel (eliminating standalone hc_combine launch + DRAM round-trip
+// on both decode M<=8 AND prefill M>8!). When NULL, behaves identically to qwen4m_hc_mix_q8_1.
+int qwen4m_hc_combine_and_mix_q8_1(
+    float* res_hc,                  // [M, hc, n_embd] FP32 (updated in-place when prev_* != NULL)
+    const float* prev_block_out_opt,// optional [M, n_embd] FP32
+    const float* prev_inject_w_opt, // optional [M, hc] FP32
+    const float* w_norm,            // [hc * n_embd] FP32 (pre-folded 1+w gamma)
+    const void* w_down,             // [hc_lr, hc * n_embd] in down_type
+    int down_type,
+    const void* w_up,               // [hc * n_embd, hc_lr] in up_type
+    int up_type,
+    const void* w_inject_opt,       // optional [hc, hc * n_embd] in inject_type
+    int inject_type,
+    float* mixed_out,               // [M, n_embd] FP32
+    void* mixed_q8_out,             // optional Q8_1 buffer
+    int q8_out_fmt,                 // QWEN4M_Q8_FMT_GROUP128 or QWEN4M_Q8_FMT_FAST32
+    float* inject_w_out_opt,        // optional [M, hc] FP32
+    void* workspace,
+    int M,
+    int hc,
+    int n_embd,
+    int hc_lr,
+    float eps,
+    qwen4m_stream_t stream
+);
+
+// Fused final L39 HC combine (in-place on res_hc -> exact post-L39 residual for MTP!) + output_hc mix!
+int qwen4m_hc_combine_and_output_mix(
+    float* res_hc,                  // [M, hc, n_embd] FP32 (updated in-place when prev_* != NULL)
+    const float* prev_block_out_opt,// optional [M, n_embd] FP32
+    const float* prev_inject_w_opt, // optional [M, hc] FP32
+    const float* w_norm,            // [hc * n_embd] FP32
+    const void* w_down,             // [hc_lr, hc * n_embd]
+    int down_type,
+    const void* w_up,               // [hc * n_embd, hc_lr]
+    int up_type,
+    float* out_embd,                // [M, n_embd] FP32
+    void* out_q8_opt,               // optional Q8_1 buffer
+    int q8_out_fmt,
+    void* workspace,
+    int M,
+    int hc,
+    int n_embd,
+    int hc_lr,
+    float eps,
+    qwen4m_stream_t stream
+);
+
 // ============================================================================
 // 2. GPU-Resident Token Embedding Gather + GPU PLE Hash/Gather + Layer-1 PLE Forward
 //    (Enables ONE single replayable full-40L HIP Graph with zero mid-pass host sync!)
@@ -410,6 +461,25 @@ int qwen4m_deltanet_decode(
     qwen4m_stream_t stream
 );
 
+// Ping-pong zero-copy verify DeltaNet decode: reads state_in (untouched!) and writes
+// final post-M state directly to state_out (0.00 ms host pointer flip on full-accept L==M!).
+int qwen4m_deltanet_decode_pingpong(
+    const float* conv_out,    // [M, 8192] FP32
+    const float* z_gate,      // [M, 4096] FP32 (nullable)
+    const float* alpha_raw,   // [M, 32] FP32
+    const float* beta_raw,    // [M, 32] FP32
+    const float* ssm_dt_bias, // [32] FP32
+    const float* ssm_a,       // [32] FP32
+    const float* ssm_norm_w,  // [128] FP32 (raw 1-centered!)
+    const void* state_in,     // [32, 128, 128] FP32 or FP16 (read-only!)
+    void* state_out,          // [32, 128, 128] FP32 or FP16 (written with post-M state!)
+    int state_is_f16,         // 0 = FP32, 1 = FP16
+    float* core_out,          // [M, 4096] FP32
+    int M,                    // 1..32
+    float eps,                // 1e-6f
+    qwen4m_stream_t stream
+);
+
 int qwen4m_deltanet_decode_batched(
     const float* conv_out,         // [B, 8192] FP32
     const float* z_gate,           // [B, 4096] FP32 (nullable)
@@ -497,6 +567,15 @@ int qwen4m_qsa_idx_tail_commit(
     qwen4m_stream_t stream
 );
 
+// HIP-Graph-safe QSA indexer tail commit reading base_pos from GPU device memory.
+int qwen4m_qsa_idx_tail_commit_graph(
+    float* k_idx_tail,         // [3, 128] FP32 (in-place updated)
+    const float* k_idx_raw_in, // [>= accepted_len, 128] FP32
+    const int32_t* d_pos,      // device pointer to single int32_t base_pos
+    int accepted_len,          // >= 1
+    qwen4m_stream_t stream
+);
+
 int qwen4m_qsa_indexer_topk(
     const float* q_idx_rot,         // [M, 4, 128] FP32
     const void* k_idx_pooled_cache, // [max_blocks, 128] F16 or Q8_0
@@ -577,6 +656,66 @@ int qwen4m_qsa_sparse_attn_graph(
     void* workspace_opt,
     size_t workspace_bytes,
     int kv_type,
+    const int32_t* d_pos,
+    int top_k_blocks,
+    int use_sparse,
+    int fixed_n_splits,
+    qwen4m_stream_t stream
+);
+
+// HIP-Graph-Safe M=1..8 Linear-Verify Device-Pos Contiguous QSA Variants (positions *d_pos + 0..M-1)
+int qwen4m_qsa_prep_and_store_verify_graph(
+    const float* q_full,         // optional [M, 8192] FP32 (NULL -> indexer-only for Turbo4)
+    const float* k_in,           // [M, 512] FP32
+    const float* v_in,           // [M, 512] FP32
+    const float* q_norm_w,       // [256] FP32
+    const float* k_norm_w,       // [256] FP32
+    const int32_t* pos_4d,       // optional [M, 4]
+    float* q_rot_out,            // [M, 16, 256] FP32
+    float* gate_out,             // [M, 16, 256] FP32
+    void* k_cache,               // [max_ctx, 2, 256] F16 or Q8_0
+    void* v_cache,               // [max_ctx, 2, 256] F16 or Q8_0
+    const float* q_idx_in,       // optional [M, 4, 128] FP32
+    const float* k_idx_raw_in,   // optional [M, 128] FP32
+    const float* idx_q_norm_w,   // optional [128] FP32
+    const float* idx_k_norm_w,   // optional [128] FP32
+    float* q_idx_rot_out,        // optional [M, 4, 128] FP32
+    void* k_idx_pooled_cache,    // optional [max_blocks, 128] F16 or Q8_0
+    float* k_idx_tail,           // optional [3, 128] FP32
+    int kv_type,
+    int idx_kv_type,
+    int M,                       // 1..8
+    const int32_t* d_pos,        // device pointer to single int32_t base_pos
+    float eps,
+    int update_tail,
+    qwen4m_stream_t stream
+);
+
+int qwen4m_qsa_indexer_topk_verify_graph(
+    const float* q_idx_rot,         // [M, 4, 128] FP32
+    const void* k_idx_pooled_cache, // [max_blocks, 128] F16 or Q8_0
+    int32_t* out_selected_blocks,   // [M, top_k_blocks] int32_t
+    int32_t* out_n_selected,        // [M] int32_t
+    void* workspace,                // >= qwen4m_qsa_indexer_workspace_bytes(M, max_blocks)
+    int idx_kv_type,
+    int M,                          // 1..8
+    const int32_t* d_pos,
+    int top_k_blocks,
+    qwen4m_stream_t stream
+);
+
+int qwen4m_qsa_sparse_attn_verify_graph(
+    const float* q_rot,                 // [M, 16, 256] FP32
+    const float* gate_opt,              // optional [M, 16, 256] FP32
+    const void* k_cache,                // [max_ctx, 2, 256] F16 or Q8_0
+    const void* v_cache,                // [max_ctx, 2, 256] F16 or Q8_0
+    const int32_t* selected_blocks_opt, // optional [M, top_k_blocks]
+    const int32_t* n_selected_opt,      // optional [M]
+    float* attn_out,                    // [M, 16, 256] FP32
+    void* workspace_opt,
+    size_t workspace_bytes,
+    int kv_type,
+    int M,                              // 1..8
     const int32_t* d_pos,
     int top_k_blocks,
     int use_sparse,
@@ -800,6 +939,46 @@ int qwen4m_copy_top256_argmax_to_next_token(
     int32_t* d_pos_opt,               // optional [B] int32_t
     int B,                            // 1..8
     int pos_delta,                    // e.g. 1 or 0
+    qwen4m_stream_t stream
+);
+
+// ============================================================================
+// 7. High-BW BF16 GEMV/WMMA (Indexer + Router) & Fused Wave32 BF16 MoE Router
+// ============================================================================
+
+// Coalesced uint4 BF16 GEMV (M <= 8, bit-exact across M=1..8, ~200+ GB/s) and
+// native BF16 WMMA (M > 8, BM=64, BN=64, BK=64) for QSA indexer.{q,k}_proj and MoE routers.
+// Requires (K & 7) == 0 for M <= 8 and (K & 15) == 0 for M > 8.
+int qwen4m_gemm_bf16(
+    const void* w_bf16,      // [N, K] BF16 (row-major uint16_t)
+    const float* x_f32,      // [M, K] FP32
+    float* out_f32,          // [M, N] FP32
+    int M,
+    int N,
+    int K,
+    int add_residual,
+    qwen4m_stream_t stream
+);
+
+// High-BW BF16 MoE Router + Zero-LDS Wave32 Softmax/TopK + CSR Schedule Builder.
+// Drop-in fast replacement for qwen4_moe_router_topk when gate_inp is BF16 and n_experts <= 256!
+int qwen4m_moe_router_topk_bf16(
+    const float* x,                  // [M, K] FP32
+    const void* gate_inp_bf16,       // [n_experts, K] BF16
+    int32_t* out_expert_ids,         // [M, top_k] int32_t
+    float* out_expert_weights,       // [M, top_k] FP32
+    int32_t* out_unique_experts,     // optional [n_experts] int32_t
+    int32_t* out_offsets,            // optional [n_experts + 1] int32_t
+    int32_t* out_pair_tokens,        // optional [M * top_k] int32_t
+    int32_t* out_pair_slots,         // optional [M * top_k] int32_t
+    int32_t* out_n_unique,           // optional [1] int32_t
+    void* workspace,                 // >= M * n_experts * sizeof(float)
+    int M,
+    int K,
+    int n_experts,                   // <= 256
+    int top_k,                       // <= 16
+    int norm_topk_prob,
+    float weights_scale,
     qwen4m_stream_t stream
 );
 
