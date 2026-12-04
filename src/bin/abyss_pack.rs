@@ -3746,6 +3746,895 @@ fn pack_inkling_dflash2_safetensors(cfg: &InklingDFlash2PackConfig) -> Result<Pa
 }
 
 // ============================================================================
+// Direct RadixArk/Qwen4-35B-A3B-Dflash2 Safetensors -> Canonical `dflash` GGUF
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Qwen4DFlash2Mode {
+    /// Flagship default: `Q8_0` for all 2D projection matrices & selector codebooks,
+    /// lossless `F32` for all 1D norms (raw `w`, NEVER `1+w`) & 3D `base_kernel`.
+    Q8,
+    /// `ABYSS_Q5_128Z6 (105)` for primary 5L `q/o/gate/up/down/fc/conv_proj`,
+    /// protected `Q8_0` for `candidate_selector.*` & `k/v_proj`, lossless `F32` for norms & `base_kernel`.
+    Q5,
+    /// Lossless exact PyTorch parity: all 2D weights `BF16`, all 1D norms (raw `w`) & 3D `base_kernel` `F32`.
+    Bf16,
+}
+
+impl Qwen4DFlash2Mode {
+    fn from_preset_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "q8"
+            | "q8_0"
+            | "qwen4-dflash2-q8"
+            | "qwen4_dflash2_q8"
+            | "qwen4-dflash2-q8_0"
+            | "qwen4_dflash2_q8_0" => Some(Self::Q8),
+            "q5"
+            | "q5-128z6"
+            | "q5_128z6"
+            | "qwen4-dflash2-q5"
+            | "qwen4_dflash2_q5" => Some(Self::Q5),
+            "bf16" | "qwen4-dflash2-bf16" | "qwen4_dflash2_bf16" => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    fn from_explicit_format_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "qwen4-dflash2-q8"
+            | "qwen4_dflash2_q8"
+            | "qwen4-dflash2-q8_0"
+            | "qwen4_dflash2_q8_0" => Some(Self::Q8),
+            "qwen4-dflash2-q5" | "qwen4_dflash2_q5" => Some(Self::Q5),
+            "qwen4-dflash2-bf16" | "qwen4_dflash2_bf16" => Some(Self::Bf16),
+            _ => None,
+        }
+    }
+
+    fn format_tag(self) -> &'static str {
+        match self {
+            Self::Q8 => "QWEN4_DFLASH2_Q8_0",
+            Self::Q5 => "QWEN4_DFLASH2_Q5",
+            Self::Bf16 => "QWEN4_DFLASH2_BF16",
+        }
+    }
+
+    #[inline]
+    fn primary_dtype(self, n_cols: usize) -> GgmlType {
+        match self {
+            Self::Q8 => GgmlType::Q8_0,
+            Self::Q5 => {
+                if n_cols % 128 == 0 {
+                    GgmlType::AbyssQ5_128Z6
+                } else {
+                    GgmlType::AbyssQ5G32
+                }
+            }
+            Self::Bf16 => GgmlType::BF16,
+        }
+    }
+
+    #[inline]
+    fn protected_dtype(self) -> GgmlType {
+        match self {
+            Self::Q8 | Self::Q5 => GgmlType::Q8_0,
+            Self::Bf16 => GgmlType::BF16,
+        }
+    }
+}
+
+struct Qwen4DFlash2PackConfig {
+    input: PathBuf,
+    output: PathBuf,
+    mode: Qwen4DFlash2Mode,
+    threads: usize,
+    dry_run: bool,
+}
+
+struct Qwen4DFlash2ParsedConfig {
+    n_layers: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    vocab_size: usize,
+    conv_kernel_size: usize,
+    conv_group_size: usize,
+    selector_rank: usize,
+    rope_theta: f32,
+    is_causal: bool,
+    use_gemma_norm: bool,
+    target_layer_ids: Vec<usize>,
+}
+
+/// Detects whether `path` is a HuggingFace `RadixArk/Qwen4-35B-A3B-Dflash2` directory:
+/// `architectures == ["DFlash2DraftModel"]`, `hidden_size == 2048`, and
+/// `dflash_config.target_layer_ids == [19, 23, 27, 31, 35]`.
+fn is_qwen4_dflash2_hf_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let cfg_path = path.join("config.json");
+    let Ok(cfg_str) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(root) = parse_json(&cfg_str) else {
+        return false;
+    };
+    let Some(archs) = root.get("architectures").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if archs.len() != 1 || archs[0].as_str() != Some("DFlash2DraftModel") {
+        return false;
+    }
+    if root.get("hidden_size").and_then(|v| v.as_usize()) != Some(2048) {
+        return false;
+    }
+    let Some(tids) = root
+        .get("dflash_config")
+        .and_then(|dc| dc.get("target_layer_ids"))
+        .and_then(|v| v.as_array())
+    else {
+        return false;
+    };
+    let parsed_tids: Option<Vec<usize>> = tids.iter().map(|v| v.as_usize()).collect();
+    parsed_tids.as_deref() == Some(&[19, 23, 27, 31, 35])
+}
+
+fn resolve_qwen4_dflash2_input_paths(input: &Path) -> Result<(PathBuf, PathBuf), String> {
+    if input.is_dir() {
+        let primary = input.join("model.safetensors");
+        let st = if primary.is_file() {
+            primary
+        } else {
+            input.join("model-00001-of-00001.safetensors")
+        };
+        if !st.is_file() {
+            return Err(format!(
+                "No model.safetensors or model-00001-of-00001.safetensors found in {}",
+                input.display()
+            ));
+        }
+        Ok((input.to_path_buf(), st))
+    } else if input.is_file() {
+        let dir = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Ok((dir, input.to_path_buf()))
+    } else {
+        Err(format!("Input path does not exist: {}", input.display()))
+    }
+}
+
+fn parse_qwen4_dflash2_config_and_metadata(
+    dir: &Path,
+    mode: Qwen4DFlash2Mode,
+) -> Result<(Qwen4DFlash2ParsedConfig, BTreeMap<String, GgufValue>), String> {
+    let cfg_path = dir.join("config.json");
+    let cfg_str = fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("Failed to read {}: {}", cfg_path.display(), e))?;
+    let root = parse_json(&cfg_str)
+        .map_err(|e| format!("Failed to parse {}: {}", cfg_path.display(), e))?;
+
+    if let Some(archs) = root.get("architectures").and_then(|v| v.as_array()) {
+        let has_dflash2 = archs
+            .iter()
+            .any(|a| a.as_str() == Some("DFlash2DraftModel"));
+        if !has_dflash2 {
+            return Err(format!(
+                "{} architectures {:?} does not include 'DFlash2DraftModel'",
+                cfg_path.display(),
+                archs
+            ));
+        }
+    }
+
+    let dc = root
+        .get("dflash_config")
+        .ok_or_else(|| format!("{} missing 'dflash_config' object", cfg_path.display()))?;
+
+    let req_u = |obj: &JsonValue, key: &str| -> Result<usize, String> {
+        obj.get(key)
+            .and_then(|v| v.as_usize())
+            .ok_or_else(|| format!("config.json missing integer '{}'", key))
+    };
+    let req_f = |obj: &JsonValue, key: &str| -> Result<f32, String> {
+        obj.get(key)
+            .and_then(|v| v.as_f32())
+            .ok_or_else(|| format!("config.json missing float '{}'", key))
+    };
+
+    let n_layers = req_u(&root, "num_hidden_layers")?;
+    let hidden_size = req_u(&root, "hidden_size")?;
+    let intermediate_size = req_u(&root, "intermediate_size")?;
+    let n_head = req_u(&root, "num_attention_heads")?;
+    let n_head_kv = req_u(&root, "num_key_value_heads")?;
+    let head_dim = req_u(&root, "head_dim")?;
+    let vocab_size = req_u(&root, "vocab_size")?;
+    let context_length = root
+        .get("max_position_embeddings")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(1_048_576);
+    let sliding_window = root
+        .get("sliding_window")
+        .and_then(|v| v.as_usize())
+        .unwrap_or(2048);
+    let rms_norm_eps = req_f(&root, "rms_norm_eps")?;
+    let is_causal = root
+        .get("is_causal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let use_gemma_norm = root
+        .get("use_gemma_norm")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if use_gemma_norm {
+        return Err(
+            "Unsupported Qwen4 DFlash2 config: use_gemma_norm=true (expected false, raw RMSNorm weights)"
+                .to_string(),
+        );
+    }
+
+    // CRITICAL: Qwen4-35B-A3B-Dflash2 uses rope_theta=1e7 (NOT 1e4!). Require explicit config value.
+    let rope_theta = root
+        .get("rope_parameters")
+        .and_then(|rp| rp.get("rope_theta"))
+        .or_else(|| root.get("rope_scaling").and_then(|rs| rs.get("rope_theta")))
+        .or_else(|| root.get("rope_theta"))
+        .and_then(|v| v.as_f32())
+        .ok_or_else(|| "config.json missing 'rope_theta' (expected 10000000.0)".to_string())?;
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        return Err(format!("Invalid rope_theta {}", rope_theta));
+    }
+    let partial_rotary_factor = root
+        .get("rope_parameters")
+        .and_then(|rp| rp.get("partial_rotary_factor"))
+        .or_else(|| {
+            root.get("rope_scaling")
+                .and_then(|rs| rs.get("partial_rotary_factor"))
+        })
+        .or_else(|| root.get("partial_rotary_factor"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let rope_dim = ((head_dim as f32) * partial_rotary_factor).round() as usize;
+
+    let block_size = dc
+        .get("block_size")
+        .or_else(|| root.get("block_size"))
+        .and_then(|v| v.as_usize())
+        .ok_or_else(|| "config.json missing integer 'block_size'".to_string())?;
+    let conv_kernel_size = req_u(dc, "conv_kernel_size")?;
+    let conv_group_size = req_u(dc, "conv_group_size")?;
+    if conv_group_size == 0 || hidden_size % conv_group_size != 0 {
+        return Err(format!(
+            "Invalid Qwen4 DFlash2 conv_group_size={} for hidden_size={}",
+            conv_group_size, hidden_size
+        ));
+    }
+    let selector_rank = req_u(dc, "selector_rank")?;
+    let selector_top_k = req_u(dc, "selector_top_k")?;
+    let mask_token_id = req_u(dc, "mask_token_id")?;
+    let output_multiplier = dc
+        .get("output_multiplier")
+        .and_then(|v| v.as_f32())
+        .unwrap_or(1.0);
+    let selector_softcap = dc
+        .get("final_logit_softcapping")
+        .or_else(|| dc.get("selector_softcap"))
+        .and_then(|v| v.as_f32())
+        .unwrap_or(0.0);
+
+    // Preserve `dflash_config.target_layer_ids` VERBATIM (0-based POST-layer outputs, no shift!).
+    let target_layer_ids: Vec<usize> = dc
+        .get("target_layer_ids")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "config.json missing dflash_config.target_layer_ids array".to_string())?
+        .iter()
+        .map(|v| {
+            v.as_usize()
+                .ok_or_else(|| "dflash_config.target_layer_ids contains non-integer".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if target_layer_ids.is_empty() {
+        return Err("dflash_config.target_layer_ids must be non-empty".to_string());
+    }
+    for w in target_layer_ids.windows(2) {
+        if w[0] >= w[1] {
+            return Err(format!(
+                "dflash_config.target_layer_ids must be strictly increasing, got {:?}",
+                target_layer_ids
+            ));
+        }
+    }
+    let num_target_layers = dc
+        .get("num_target_layers")
+        .or_else(|| root.get("num_target_layers"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(40);
+
+    let target_layer_vals: Vec<GgufValue> = target_layer_ids
+        .iter()
+        .map(|&id| GgufValue::U32(id as u32))
+        .collect();
+
+    let mut kvs: BTreeMap<String, GgufValue> = BTreeMap::new();
+    kvs.insert("general.architecture".into(), GgufValue::String("dflash".into()));
+    kvs.insert("general.type".into(), GgufValue::String("model".into()));
+    kvs.insert(
+        "general.name".into(),
+        GgufValue::String("Qwen4-35B-A3B-DFlash2".into()),
+    );
+    kvs.insert(
+        "general.alignment".into(),
+        GgufValue::U32(GGUF_ALIGNMENT as u32),
+    );
+    kvs.insert(
+        "abyss.quant_format".into(),
+        GgufValue::String(mode.format_tag().into()),
+    );
+
+    // Canonical `dflash.*` metadata matching `pack_inkling_dflash2_safetensors` + Qwen4 DFlash2 keys.
+    kvs.insert(
+        "dflash.target_architecture".into(),
+        GgufValue::String("qwen4moe".into()),
+    );
+    kvs.insert("dflash.block_count".into(), GgufValue::U32(n_layers as u32));
+    kvs.insert(
+        "dflash.context_length".into(),
+        GgufValue::U32(context_length as u32),
+    );
+    kvs.insert(
+        "dflash.embedding_length".into(),
+        GgufValue::U32(hidden_size as u32),
+    );
+    kvs.insert(
+        "dflash.feed_forward_length".into(),
+        GgufValue::U32(intermediate_size as u32),
+    );
+    kvs.insert(
+        "dflash.attention.head_count".into(),
+        GgufValue::U32(n_head as u32),
+    );
+    kvs.insert(
+        "dflash.attention.head_count_kv".into(),
+        GgufValue::U32(n_head_kv as u32),
+    );
+    kvs.insert(
+        "dflash.attention.key_length".into(),
+        GgufValue::U32(head_dim as u32),
+    );
+    kvs.insert(
+        "dflash.attention.value_length".into(),
+        GgufValue::U32(head_dim as u32),
+    );
+    kvs.insert(
+        "dflash.attention.layer_norm_rms_epsilon".into(),
+        GgufValue::F32(rms_norm_eps),
+    );
+    kvs.insert(
+        "dflash.attention.sliding_window".into(),
+        GgufValue::U32(sliding_window as u32),
+    );
+    kvs.insert(
+        "dflash.sliding_window".into(),
+        GgufValue::U32(sliding_window as u32),
+    );
+    kvs.insert("dflash.rope.freq_base".into(), GgufValue::F32(rope_theta));
+    kvs.insert("dflash.rope_theta".into(), GgufValue::F32(rope_theta));
+    kvs.insert(
+        "dflash.rope.dimension_count".into(),
+        GgufValue::U32(rope_dim as u32),
+    );
+    kvs.insert("dflash.is_causal".into(), GgufValue::Bool(is_causal));
+    kvs.insert(
+        "dflash.use_gemma_norm".into(),
+        GgufValue::Bool(use_gemma_norm),
+    );
+    kvs.insert("dflash.block_size".into(), GgufValue::U32(block_size as u32));
+    kvs.insert(
+        "dflash.conv_kernel_size".into(),
+        GgufValue::U32(conv_kernel_size as u32),
+    );
+    kvs.insert(
+        "dflash.conv_group_size".into(),
+        GgufValue::U32(conv_group_size as u32),
+    );
+    kvs.insert(
+        "dflash.selector_rank".into(),
+        GgufValue::U32(selector_rank as u32),
+    );
+    kvs.insert(
+        "dflash.selector_top_k".into(),
+        GgufValue::U32(selector_top_k as u32),
+    );
+    kvs.insert(
+        "dflash.output_multiplier".into(),
+        GgufValue::F32(output_multiplier),
+    );
+    kvs.insert(
+        "dflash.selector_softcap".into(),
+        GgufValue::F32(selector_softcap),
+    );
+    kvs.insert(
+        "dflash.final_logit_softcapping".into(),
+        GgufValue::F32(selector_softcap),
+    );
+    kvs.insert(
+        "dflash.target_layers".into(),
+        GgufValue::Array(target_layer_vals.clone()),
+    );
+    kvs.insert(
+        "dflash.target_layer_ids".into(),
+        GgufValue::Array(target_layer_vals),
+    );
+    kvs.insert(
+        "dflash.num_target_layers".into(),
+        GgufValue::U32(num_target_layers as u32),
+    );
+    kvs.insert("dflash.vocab_size".into(), GgufValue::U32(vocab_size as u32));
+    kvs.insert(
+        "dflash.mask_token_id".into(),
+        GgufValue::U32(mask_token_id as u32),
+    );
+    kvs.insert(
+        "tokenizer.ggml.mask_token_id".into(),
+        GgufValue::U32(mask_token_id as u32),
+    );
+
+    Ok((
+        Qwen4DFlash2ParsedConfig {
+            n_layers,
+            hidden_size,
+            intermediate_size,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab_size,
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            rope_theta,
+            is_causal,
+            use_gemma_norm,
+            target_layer_ids,
+        },
+        kvs,
+    ))
+}
+
+fn plan_qwen4_dflash2_safetensors(
+    st: &SafetensorsFile,
+    cfg: &Qwen4DFlash2ParsedConfig,
+    mode: Qwen4DFlash2Mode,
+) -> Result<Vec<InklingTensorEmit>, String> {
+    let embd = cfg.hidden_size;
+    let n_ff = cfg.intermediate_size;
+    let q_dim = cfg.n_head * cfg.head_dim;
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let fc_in_dim = cfg.target_layer_ids.len() * embd;
+    let conv_k = cfg.conv_kernel_size;
+    let conv_proj_dim = 2 * conv_k * (embd / cfg.conv_group_size);
+    let sel_rank = cfg.selector_rank;
+    let vocab = cfg.vocab_size;
+
+    let prefix = if st.tensors.contains_key("model.fc.weight") {
+        "model."
+    } else {
+        ""
+    };
+
+    let expected_total = 6 + 15 * cfg.n_layers;
+    let mut emits: Vec<InklingTensorEmit> = Vec::with_capacity(expected_total);
+    let mut consumed: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(expected_total);
+
+    let push_2d = |emits: &mut Vec<InklingTensorEmit>,
+                   consumed: &mut std::collections::HashSet<String>,
+                   gguf_name: String,
+                   src_name: String,
+                   expected_rows: usize,
+                   expected_cols: usize,
+                   dst_dtype: GgmlType|
+     -> Result<(), String> {
+        let (e, _) = st.get(&src_name)?;
+        if e.shape != [expected_rows, expected_cols] {
+            return Err(format!(
+                "Qwen4 DFlash2 tensor '{}' shape {:?} != expected [{}, {}]",
+                src_name, e.shape, expected_rows, expected_cols
+            ));
+        }
+        let _ = e.dtype.as_ggml_float()?;
+        let dst_nbytes = dst_dtype.row_bytes(expected_cols) * expected_rows;
+        consumed.insert(src_name.clone());
+        let op = if dst_dtype == GgmlType::BF16 && e.dtype == StDtype::BF16 {
+            InklingTensorOp::CopyVerbatim { src_name }
+        } else {
+            InklingTensorOp::QuantizeFloatRows {
+                src_name,
+                n_cols: expected_cols,
+                n_rows: expected_rows,
+            }
+        };
+        emits.push(InklingTensorEmit {
+            gguf_name,
+            gguf_dims: vec![expected_cols, expected_rows],
+            dst_dtype,
+            dst_nbytes,
+            op,
+        });
+        Ok(())
+    };
+
+    // Lossless F32 cast preserving RAW `w` (NEVER `1+w`!) for all 1D norms & 3D `base_kernel`.
+    let push_raw_f32 = |emits: &mut Vec<InklingTensorEmit>,
+                        consumed: &mut std::collections::HashSet<String>,
+                        gguf_name: String,
+                        src_name: String,
+                        expected_st_shape: &[usize]|
+     -> Result<(), String> {
+        let (e, _) = st.get(&src_name)?;
+        if e.shape.as_slice() != expected_st_shape {
+            return Err(format!(
+                "Qwen4 DFlash2 tensor '{}' shape {:?} != expected {:?}",
+                src_name, e.shape, expected_st_shape
+            ));
+        }
+        let _ = e.dtype.as_ggml_float()?;
+        let n_elems: usize = e.shape.iter().copied().product();
+        let mut gguf_dims = e.shape.clone();
+        gguf_dims.reverse();
+        consumed.insert(src_name.clone());
+        emits.push(InklingTensorEmit {
+            gguf_name,
+            gguf_dims,
+            dst_dtype: GgmlType::F32,
+            dst_nbytes: n_elems * 4,
+            op: if e.dtype == StDtype::F32 {
+                InklingTensorOp::CopyVerbatim { src_name }
+            } else {
+                InklingTensorOp::CastToF32 { src_name }
+            },
+        });
+        Ok(())
+    };
+
+    // 1. Global tensors (6 tensors)
+    push_2d(
+        &mut emits,
+        &mut consumed,
+        "fc.weight".into(),
+        format!("{prefix}fc.weight"),
+        embd,
+        fc_in_dim,
+        mode.primary_dtype(fc_in_dim),
+    )?;
+    // Norms -> lossless F32 (RAW `w`, NEVER `1+w`!)
+    push_raw_f32(
+        &mut emits,
+        &mut consumed,
+        "enc.output_norm.weight".into(),
+        format!("{prefix}hidden_norm.weight"),
+        &[embd],
+    )?;
+    push_raw_f32(
+        &mut emits,
+        &mut consumed,
+        "output_norm.weight".into(),
+        format!("{prefix}norm.weight"),
+        &[embd],
+    )?;
+    // Candidate selector hidden projection & rank-256 codebooks -> protected Q8_0 (or BF16 in bf16 preset)
+    push_2d(
+        &mut emits,
+        &mut consumed,
+        "selector_hidden.weight".into(),
+        format!("{prefix}candidate_selector.hidden_projection.weight"),
+        sel_rank,
+        embd,
+        mode.protected_dtype(),
+    )?;
+    push_2d(
+        &mut emits,
+        &mut consumed,
+        "selector_predecessor.weight".into(),
+        format!("{prefix}candidate_selector.predecessor_codebook"),
+        vocab,
+        sel_rank,
+        mode.protected_dtype(),
+    )?;
+    push_2d(
+        &mut emits,
+        &mut consumed,
+        "selector_successor.weight".into(),
+        format!("{prefix}candidate_selector.successor_codebook"),
+        vocab,
+        sel_rank,
+        mode.protected_dtype(),
+    )?;
+
+    // 2. Per-layer tensors (`15 * n_layers` = 75 tensors for 5L; total = 81)
+    for i in 0..cfg.n_layers {
+        let lp = format!("{prefix}layers.{i}.");
+
+        // Norms (RAW `w`, NEVER `1+w`!) & dynamic conv base kernels -> lossless F32
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_norm.weight"),
+            format!("{lp}input_layernorm.weight"),
+            &[embd],
+        )?;
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_norm.weight"),
+            format!("{lp}post_attention_layernorm.weight"),
+            &[embd],
+        )?;
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_q_norm.weight"),
+            format!("{lp}self_attn.q_norm.weight"),
+            &[cfg.head_dim],
+        )?;
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_k_norm.weight"),
+            format!("{lp}self_attn.k_norm.weight"),
+            &[cfg.head_dim],
+        )?;
+        // Row-major `[2, conv_k, embd]` -> GGUF `[embd, conv_k, 2]` (no transpose; matches `qwen4_dflash_conv2`).
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_conv_base"),
+            format!("{lp}attention_conv.base_kernel"),
+            &[2, conv_k, embd],
+        )?;
+        push_raw_f32(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_conv_base"),
+            format!("{lp}mlp_conv.base_kernel"),
+            &[2, conv_k, embd],
+        )?;
+
+        // Dynamic conv projections -> primary dtype
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_conv_proj.weight"),
+            format!("{lp}attention_conv.kernel_projection.weight"),
+            conv_proj_dim,
+            embd,
+            mode.primary_dtype(embd),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_conv_proj.weight"),
+            format!("{lp}mlp_conv.kernel_projection.weight"),
+            conv_proj_dim,
+            embd,
+            mode.primary_dtype(embd),
+        )?;
+
+        // Attention Q/O -> primary dtype; small K/V `[256, 2048]` -> protected Q8_0 (or BF16 in bf16 preset)
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_q.weight"),
+            format!("{lp}self_attn.q_proj.weight"),
+            q_dim,
+            embd,
+            mode.primary_dtype(embd),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_k.weight"),
+            format!("{lp}self_attn.k_proj.weight"),
+            kv_dim,
+            embd,
+            mode.protected_dtype(),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_v.weight"),
+            format!("{lp}self_attn.v_proj.weight"),
+            kv_dim,
+            embd,
+            mode.protected_dtype(),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.attn_output.weight"),
+            format!("{lp}self_attn.o_proj.weight"),
+            embd,
+            q_dim,
+            mode.primary_dtype(q_dim),
+        )?;
+
+        // SwiGLU MLP -> primary dtype
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_gate.weight"),
+            format!("{lp}mlp.gate_proj.weight"),
+            n_ff,
+            embd,
+            mode.primary_dtype(embd),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_up.weight"),
+            format!("{lp}mlp.up_proj.weight"),
+            n_ff,
+            embd,
+            mode.primary_dtype(embd),
+        )?;
+        push_2d(
+            &mut emits,
+            &mut consumed,
+            format!("blk.{i}.ffn_down.weight"),
+            format!("{lp}mlp.down_proj.weight"),
+            embd,
+            n_ff,
+            mode.primary_dtype(n_ff),
+        )?;
+    }
+
+    // Strict 81/81 (6 + 15*L) zero-unmapped-tensor audit!
+    if emits.len() != expected_total || consumed.len() != expected_total {
+        return Err(format!(
+            "Qwen4 DFlash2 tensor count mismatch: planned={} consumed={} expected={}",
+            emits.len(),
+            consumed.len(),
+            expected_total
+        ));
+    }
+    if consumed.len() != st.tensors.len() {
+        let mut unmapped: Vec<&str> = st
+            .tensors
+            .keys()
+            .filter(|k| !consumed.contains(*k))
+            .map(|s| s.as_str())
+            .collect();
+        unmapped.sort_unstable();
+        return Err(format!(
+            "Qwen4 DFlash2 safetensors has {} unmapped tensor(s): {:?}",
+            unmapped.len(),
+            unmapped
+        ));
+    }
+
+    Ok(emits)
+}
+
+fn pack_qwen4_dflash2_safetensors(cfg: &Qwen4DFlash2PackConfig) -> Result<PathBuf, String> {
+    let t0 = Instant::now();
+    let (model_dir, st_path) = resolve_qwen4_dflash2_input_paths(&cfg.input)?;
+    let (parsed_cfg, kvs) = parse_qwen4_dflash2_config_and_metadata(&model_dir, cfg.mode)?;
+    let st = SafetensorsFile::open(&st_path)?;
+    let emits = plan_qwen4_dflash2_safetensors(&st, &parsed_cfg, cfg.mode)?;
+
+    let mut by_dtype: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut total_dst_bytes = 0usize;
+    for e in &emits {
+        total_dst_bytes += e.dst_nbytes;
+        let entry = by_dtype.entry(e.dst_dtype.name()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += e.dst_nbytes;
+    }
+
+    eprintln!(
+        "[abyss-pack:qwen4-dflash2] input={} ({} layers, {}/{} tensors mapped, targets={:?}, rope_theta={}, is_causal={}, gemma_norm={}) -> {} ({:.2} MiB / {:.2} MB, threads={})",
+        st_path.display(),
+        parsed_cfg.n_layers,
+        emits.len(),
+        st.tensors.len(),
+        parsed_cfg.target_layer_ids,
+        parsed_cfg.rope_theta,
+        parsed_cfg.is_causal,
+        parsed_cfg.use_gemma_norm,
+        cfg.mode.format_tag(),
+        total_dst_bytes as f64 / (1024.0 * 1024.0),
+        total_dst_bytes as f64 / 1e6,
+        cfg.threads,
+    );
+    for (name, (cnt, bytes)) in &by_dtype {
+        eprintln!(
+            "  dtype {:14}: {:4} tensors | {:8.2} MiB ({:6.2} MB)",
+            name,
+            cnt,
+            *bytes as f64 / (1024.0 * 1024.0),
+            *bytes as f64 / 1e6
+        );
+    }
+
+    if cfg.dry_run {
+        return Ok(cfg.output.clone());
+    }
+
+    if let Some(parent) = cfg.output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+
+    // Build GGUF v3 header
+    let mut hdr = Vec::with_capacity(64 * 1024);
+    hdr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    hdr.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    hdr.extend_from_slice(&(emits.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (k, v) in &kvs {
+        write_kv_entry(&mut hdr, k, v);
+    }
+    let mut offsets = Vec::with_capacity(emits.len());
+    let mut cur_off = 0usize;
+    for e in &emits {
+        cur_off = align_up(cur_off, GGUF_ALIGNMENT);
+        offsets.push(cur_off);
+        cur_off += e.dst_nbytes;
+    }
+    for (e, &off) in emits.iter().zip(offsets.iter()) {
+        hdr.extend_from_slice(&(e.gguf_name.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(e.gguf_name.as_bytes());
+        hdr.extend_from_slice(&(e.gguf_dims.len() as u32).to_le_bytes());
+        for &d in &e.gguf_dims {
+            hdr.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        hdr.extend_from_slice(&(e.dst_dtype as u32).to_le_bytes());
+        hdr.extend_from_slice(&(off as u64).to_le_bytes());
+    }
+    let aligned_hdr_len = align_up(hdr.len(), GGUF_ALIGNMENT);
+    hdr.resize(aligned_hdr_len, 0);
+
+    let file = File::create(&cfg.output)
+        .map_err(|e| format!("failed to create {}: {}", cfg.output.display(), e))?;
+    let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, file);
+    writer
+        .write_all(&hdr)
+        .map_err(|e| format!("header write failed: {}", e))?;
+
+    let zeros = [0u8; GGUF_ALIGNMENT];
+    let mut data_pos = 0usize;
+    for (e, &target_off) in emits.iter().zip(offsets.iter()) {
+        if target_off > data_pos {
+            writer
+                .write_all(&zeros[..target_off - data_pos])
+                .map_err(|err| format!("padding write failed: {}", err))?;
+            data_pos = target_off;
+        }
+        stream_emit_inkling_tensor(&st, e, cfg.threads, &mut writer)?;
+        data_pos += e.dst_nbytes;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("flush failed on {}: {}", cfg.output.display(), e))?;
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    eprintln!(
+        "[abyss-pack:qwen4-dflash2] DONE {} in {:.2}s ({:.2} GB/s)",
+        cfg.output.display(),
+        elapsed,
+        (total_dst_bytes as f64 / 1e9) / elapsed.max(1e-6),
+    );
+    Ok(cfg.output.clone())
+}
+
+// ============================================================================
 // Direct Multi-Shard HuggingFace Safetensors -> Abyss GGUF v3 Packer for
 // Qwen4-35B-A3B (`general.architecture = "qwen4moe"`)
 // ============================================================================
@@ -6356,21 +7245,29 @@ fn pack_qwen4_safetensors(cfg: &Qwen4PackConfig) -> Result<Vec<PathBuf>, String>
 
 fn print_usage() {
     eprintln!(
-        "Usage: abyss_pack [pack-qwen4] --input <in.gguf|hf_model_dir> --output <out.gguf> [OPTIONS]\n\
+        "Usage: abyss_pack [pack-qwen4|--qwen4-dflash2] --input <in.gguf|hf_model_dir|model.safetensors> --output <out.gguf> [OPTIONS]\n\
          Options:\n\
-           --preset <name>          Qwen4 HF safetensors preset (also accepted by --format):\n\
+           --qwen4-dflash2          Pack RadixArk/Qwen4-35B-A3B-Dflash2 safetensors -> canonical dflash GGUF\n\
+                                    (also auto-detected when --input is a DFlash2DraftModel dir with hidden_size=2048 & targets=[19,23,27,31,35]):\n\
+                                      --preset q8         = [FLAGSHIP DEFAULT] Q8_0 all 2D projections & selector + F32 raw norms/base_kernel\n\
+                                      --preset q5         = ABYSS_Q5_128Z6(105) 5L q/o/gate/up/down/fc/conv_proj + protected Q8_0 selector/KV + F32 norms\n\
+                                      --preset bf16       = Lossless exact PyTorch parity (BF16 all 2D weights + F32 raw norms/base_kernel)\n\
+           --preset <name>          Qwen4 / Qwen4-DFlash2 HF safetensors preset (also accepted by --format):\n\
                                       qwen4-q8            = [FLAGSHIP DEFAULT] Pure Q8_0 backbone/MoE/LM-head/embed + Q8_0 PLE + BF16 router/indexer/inject\n\
                                       qwen4-bf16          = Lossless exact PyTorch parity (BF16 weights, F32 norms/conv1d, default BF16 PLE)\n\
                                       qwen4-q5-hq         = Q5_128Z6(105) mid MoE + Q8_0 edge MoE/backbone/LM-head/embed + BF16 router/indexer/inject\n\
                                       qwen4-q4-hq         = Q4_128Z6(104) mid MoE + Q5_128Z6(105) edge MoE/backbone/LM-head + Q8_0 K/V/alpha/beta/PLE-proj/embed\n\
            --ple-type <type>        Qwen4 PLE table dtype: q8_0|iq4_nl|bf16 [default: q8_0 for qwen4-q8, bf16 for qwen4-bf16, iq4_nl for q4/q5]\n\
            --no-mtp                 Skip packing native MTP (mtp.*) layer weights for Qwen4 [default: pack if present]\n\
-           --format q4|q5|q4-g32|q5-g32|qwen4-bf16|qwen4-q8|qwen4-q5-hq|qwen4-q4-hq|inkling-q5|inkling-q5-hq|inkling-q8|inkling-dflash2-q8|inkling-dflash2-q5|inkling-dflash2-q4\n\
-                                    Target Abyss-Native format (auto-detects HF qwen4_moe dir when --input is a directory):\n\
+           --format q4|q5|q4-g32|q5-g32|qwen4-bf16|qwen4-q8|qwen4-q5-hq|qwen4-q4-hq|qwen4-dflash2-q8|qwen4-dflash2-q5|qwen4-dflash2-bf16|inkling-q5|inkling-q5-hq|inkling-q8|inkling-dflash2-q8|inkling-dflash2-q5|inkling-dflash2-q4\n\
+                                    Target Abyss-Native format (auto-detects HF qwen4_moe / Qwen4 DFlash2 dir when --input is a directory):\n\
                                       q4                  = Q4-HQ: ABYSS_Q4_128Z6(104) routed MoE + Q5(105/103) always-active backbone [default]\n\
                                       q5                  = ABYSS_Q5_128Z6(105) + ABYSS_Q5_G32(103) for K=320\n\
                                       q4-g32              = ABYSS_Q4_G32(102) legacy alias\n\
                                       q5-g32              = ABYSS_Q5_G32(103) legacy alias\n\
+                                      qwen4-dflash2-q8    = RadixArk/Qwen4-35B-A3B-Dflash2 safetensors -> canonical dflash GGUF (Q8_0)\n\
+                                      qwen4-dflash2-q5    = RadixArk/Qwen4-35B-A3B-Dflash2 safetensors -> canonical dflash GGUF (ABYSS_Q5_128Z6 + Q8_0 selector/KV)\n\
+                                      qwen4-dflash2-bf16  = RadixArk/Qwen4-35B-A3B-Dflash2 safetensors -> canonical dflash GGUF (lossless BF16)\n\
                                       inkling-q5          = Official Inkling-2-Mini safetensors -> zero-MoE-loss NVFP4(106)+MXFP8(107) + Q5(105) attn/LM-head\n\
                                       inkling-q5-hq       = Official Inkling-2-Mini safetensors -> zero-MoE-loss NVFP4(106)+MXFP8(107) + Q5(105) Q/gate/rel + Q8_0 K/V/Wo/LM-head\n\
                                       inkling-q8          = Official Inkling-2-Mini safetensors -> zero-MoE-loss NVFP4(106)+MXFP8(107) + Q8_0 attn/LM-head\n\
@@ -6400,8 +7297,11 @@ fn main() {
     let mut output: Option<PathBuf> = None;
     let mut format = PackFormat::Q4;
     let mut raw_format_str: Option<String> = None;
+    let mut raw_preset_str: Option<String> = None;
     let mut inkling_mode: Option<InklingNativeMode> = None;
     let mut inkling_dflash2_mode: Option<InklingDFlash2Mode> = None;
+    let mut qwen4_dflash2_flag = false;
+    let mut qwen4_dflash2_mode: Option<Qwen4DFlash2Mode> = None;
     let mut qwen4_subcmd = false;
     let mut qwen4_preset: Option<Qwen4Preset> = None;
     let mut ple_type_override: Option<Qwen4PleType> = None;
@@ -6422,6 +7322,7 @@ fn main() {
     }
     while i < args.len() {
         match args[i].as_str() {
+            "--qwen4-dflash2" => qwen4_dflash2_flag = true,
             "--input" | "-i" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -6437,19 +7338,28 @@ fn main() {
             "--preset" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    match Qwen4Preset::from_short_str(v) {
-                        Some(p) => {
-                            qwen4_preset = Some(p);
-                            inkling_mode = None;
-                            inkling_dflash2_mode = None;
-                        }
-                        None => {
-                            eprintln!(
-                                "error: unsupported --preset '{}' (expected qwen4-bf16, qwen4-q8, qwen4-q5-hq, or qwen4-q4-hq)",
-                                v
-                            );
-                            std::process::exit(2);
-                        }
+                    raw_preset_str = Some(v.clone());
+                    if let Some(m) = Qwen4DFlash2Mode::from_explicit_format_str(v) {
+                        qwen4_dflash2_mode = Some(m);
+                        qwen4_preset = None;
+                        inkling_mode = None;
+                        inkling_dflash2_mode = None;
+                    } else if let Some(p) = Qwen4Preset::from_short_str(v) {
+                        qwen4_preset = Some(p);
+                        qwen4_dflash2_mode = None;
+                        inkling_mode = None;
+                        inkling_dflash2_mode = None;
+                    } else if Qwen4DFlash2Mode::from_preset_str(v).is_some() {
+                        qwen4_preset = None;
+                        qwen4_dflash2_mode = None;
+                        inkling_mode = None;
+                        inkling_dflash2_mode = None;
+                    } else {
+                        eprintln!(
+                            "error: unsupported --preset '{}' (expected qwen4-bf16, qwen4-q8, qwen4-q5-hq, qwen4-q4-hq, or for --qwen4-dflash2: q8, q5, bf16)",
+                            v
+                        );
+                        std::process::exit(2);
                     }
                 }
             }
@@ -6470,13 +7380,20 @@ fn main() {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     raw_format_str = Some(v.clone());
-                    if let Some(p) = Qwen4Preset::from_str(v) {
+                    if let Some(m) = Qwen4DFlash2Mode::from_explicit_format_str(v) {
+                        qwen4_dflash2_mode = Some(m);
+                        qwen4_preset = None;
+                        inkling_mode = None;
+                        inkling_dflash2_mode = None;
+                    } else if let Some(p) = Qwen4Preset::from_str(v) {
                         qwen4_preset = Some(p);
+                        qwen4_dflash2_mode = None;
                         inkling_mode = None;
                         inkling_dflash2_mode = None;
                     } else if qwen4_subcmd {
                         if let Some(p) = Qwen4Preset::from_short_str(v) {
                             qwen4_preset = Some(p);
+                            qwen4_dflash2_mode = None;
                             inkling_mode = None;
                             inkling_dflash2_mode = None;
                         } else {
@@ -6491,35 +7408,41 @@ fn main() {
                             "q4" | "q4-128z6" | "q4_128z6" | "abyss_q4_128z6" | "104" => {
                                 format = PackFormat::Q4;
                                 qwen4_preset = None;
+                                qwen4_dflash2_mode = None;
                                 inkling_mode = None;
                                 inkling_dflash2_mode = None;
                             }
                             "q5" | "q5-128z6" | "q5_128z6" | "abyss_q5_128z6" | "105" => {
                                 format = PackFormat::Q5;
                                 qwen4_preset = None;
+                                qwen4_dflash2_mode = None;
                                 inkling_mode = None;
                                 inkling_dflash2_mode = None;
                             }
                             "q4-g32" | "q4_g32" | "abyss_q4_g32" | "102" => {
                                 format = PackFormat::Q4G32;
                                 qwen4_preset = None;
+                                qwen4_dflash2_mode = None;
                                 inkling_mode = None;
                                 inkling_dflash2_mode = None;
                             }
                             "q5-g32" | "q5_g32" | "abyss_q5_g32" | "103" => {
                                 format = PackFormat::Q5G32;
                                 qwen4_preset = None;
+                                qwen4_dflash2_mode = None;
                                 inkling_mode = None;
                                 inkling_dflash2_mode = None;
                             }
                             "bf16" | "q8" | "q8_0" | "q5-hq" | "q5_hq" | "q4-hq" | "q4_hq" => {
                                 qwen4_preset = Qwen4Preset::from_short_str(v);
+                                qwen4_dflash2_mode = None;
                                 inkling_mode = None;
                                 inkling_dflash2_mode = None;
                             }
                             "inkling-q5" | "inkling_q5" | "inkling-native-q5" | "native-q5" => {
                                 inkling_mode = Some(InklingNativeMode::NativeQ5);
                                 inkling_dflash2_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             "inkling-q5-hq"
@@ -6528,11 +7451,13 @@ fn main() {
                             | "native-q5-hq" => {
                                 inkling_mode = Some(InklingNativeMode::NativeQ5Hq);
                                 inkling_dflash2_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             "inkling-q8" | "inkling_q8" | "inkling-native-q8" | "native-q8" => {
                                 inkling_mode = Some(InklingNativeMode::NativeQ8);
                                 inkling_dflash2_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             "inkling-dflash2-q8"
@@ -6541,21 +7466,24 @@ fn main() {
                             | "inkling_dflash2_q8_0" => {
                                 inkling_dflash2_mode = Some(InklingDFlash2Mode::Q8);
                                 inkling_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             "inkling-dflash2-q5" | "inkling_dflash2_q5" => {
                                 inkling_dflash2_mode = Some(InklingDFlash2Mode::Q5);
                                 inkling_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             "inkling-dflash2-q4" | "inkling_dflash2_q4" => {
                                 inkling_dflash2_mode = Some(InklingDFlash2Mode::Q4);
                                 inkling_mode = None;
+                                qwen4_dflash2_mode = None;
                                 qwen4_preset = None;
                             }
                             other => {
                                 eprintln!(
-                                    "error: unsupported --format '{}' (expected q4, q5, q4-g32, q5-g32, qwen4-bf16, qwen4-q8, qwen4-q5-hq, qwen4-q4-hq, inkling-q5, inkling-q5-hq, inkling-q8, inkling-dflash2-q8, inkling-dflash2-q5, or inkling-dflash2-q4)",
+                                    "error: unsupported --format '{}' (expected q4, q5, q4-g32, q5-g32, qwen4-bf16, qwen4-q8, qwen4-q5-hq, qwen4-q4-hq, qwen4-dflash2-q8, qwen4-dflash2-q5, qwen4-dflash2-bf16, inkling-q5, inkling-q5-hq, inkling-q8, inkling-dflash2-q8, inkling-dflash2-q5, or inkling-dflash2-q4)",
                                     other
                                 );
                                 std::process::exit(2);
@@ -6638,6 +7566,67 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    // Dispatch to RadixArk/Qwen4-35B-A3B-Dflash2 packer if explicitly requested
+    // (`--qwen4-dflash2` or `--format/--preset qwen4-dflash2-{q8,q5,bf16}`) OR auto-detected
+    // when `--input` is a directory with `architectures == ["DFlash2DraftModel"]`,
+    // `hidden_size == 2048`, and `target_layer_ids == [19, 23, 27, 31, 35]`.
+    let auto_qwen4_dflash2 = !qwen4_subcmd
+        && !qwen4_dflash2_flag
+        && qwen4_dflash2_mode.is_none()
+        && is_qwen4_dflash2_hf_dir(&input);
+
+    if qwen4_dflash2_flag || qwen4_dflash2_mode.is_some() || auto_qwen4_dflash2 {
+        let mode = if let Some(m) = qwen4_dflash2_mode {
+            m
+        } else if let Some(ref ps) = raw_preset_str {
+            match Qwen4DFlash2Mode::from_preset_str(ps) {
+                Some(m) => m,
+                None => {
+                    eprintln!(
+                        "error: unsupported --preset '{}' for --qwen4-dflash2 (expected q8, q5, or bf16)",
+                        ps
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else if let Some(ref fs_arg) = raw_format_str {
+            match Qwen4DFlash2Mode::from_preset_str(fs_arg) {
+                Some(m) => m,
+                None => {
+                    eprintln!(
+                        "error: unsupported --format '{}' for --qwen4-dflash2 (expected q8, q5, bf16, qwen4-dflash2-q8, qwen4-dflash2-q5, or qwen4-dflash2-bf16)",
+                        fs_arg
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            Qwen4DFlash2Mode::Q8
+        };
+        let dcfg = Qwen4DFlash2PackConfig {
+            input,
+            output,
+            mode,
+            threads,
+            dry_run,
+        };
+        if let Err(e) = pack_qwen4_dflash2_safetensors(&dcfg) {
+            eprintln!("[abyss-pack:qwen4-dflash2] ERROR: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(ref ps) = raw_preset_str {
+        if qwen4_preset.is_none() {
+            eprintln!(
+                "error: unsupported --preset '{}' (expected qwen4-bf16, qwen4-q8, qwen4-q5-hq, or qwen4-q4-hq)",
+                ps
+            );
+            std::process::exit(2);
+        }
     }
 
     // Dispatch to Qwen4 HF safetensors packer if explicitly selected (`pack-qwen4` / `--preset qwen4-*`)
@@ -8410,5 +9399,430 @@ mod tests {
         let ids = tok.encode("Hello, Qwen4-35B-A3B!");
         assert!(!ids.is_empty());
         assert_eq!(tok.decode(&ids, false), "Hello, Qwen4-35B-A3B!");
+    }
+
+    #[test]
+    fn test_qwen4_dflash2_safetensors_packer_roundtrip_and_audit() {
+        let dir = std::env::temp_dir().join(format!(
+            "abyss_pack_qwen4_dflash2_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let n_layers = 5usize;
+        let embd = 128usize;
+        let n_ff = 256usize;
+        let n_head = 16usize;
+        let n_head_kv = 2usize;
+        let head_dim = 8usize;
+        let q_dim = n_head * head_dim; // 128
+        let kv_dim = n_head_kv * head_dim; // 16
+        let conv_k = 2usize;
+        let conv_g = 16usize;
+        let conv_proj_dim = 2 * conv_k * (embd / conv_g); // 32
+        let sel_rank = 128usize;
+        let vocab = 64usize;
+        let target_ids = [19usize, 23, 27, 31, 35];
+        let n_targets = target_ids.len(); // 5
+
+        let config_json = format!(
+            r#"{{
+              "architectures": ["DFlash2DraftModel"],
+              "block_size": 8,
+              "dflash_config": {{
+                "attention_mode": "gqa",
+                "block_size": 8,
+                "conv_group_size": {conv_g},
+                "conv_kernel_size": {conv_k},
+                "final_logit_softcapping": null,
+                "mask_token": "<|MASK|>",
+                "mask_token_id": 248077,
+                "num_target_layers": null,
+                "output_multiplier": 1.0,
+                "selector_rank": {sel_rank},
+                "selector_top_k": 16,
+                "target_layer_ids": [19, 23, 27, 31, 35]
+              }},
+              "head_dim": {head_dim},
+              "hidden_size": {embd},
+              "intermediate_size": {n_ff},
+              "is_causal": true,
+              "max_position_embeddings": 1048576,
+              "model_type": "qwen3",
+              "num_attention_heads": {n_head},
+              "num_hidden_layers": {n_layers},
+              "num_key_value_heads": {n_head_kv},
+              "num_target_layers": null,
+              "partial_rotary_factor": 1.0,
+              "rms_norm_eps": 1e-06,
+              "rope_parameters": {{
+                "partial_rotary_factor": 1.0,
+                "rope_theta": 10000000,
+                "rope_type": "default",
+                "use_fope": false
+              }},
+              "rope_theta": 10000000,
+              "sliding_window": 2048,
+              "use_gemma_norm": false,
+              "vocab_size": {vocab}
+            }}"#
+        );
+        fs::write(dir.join("config.json"), &config_json).unwrap();
+
+        // Exact BF16-representable non-1.0 norm values to prove RAW `w` (NEVER `1 + w`!)
+        let raw_hidden_norm = 0.949_218_75_f32;
+        let raw_out_norm = 2.921_875_f32;
+        let raw_in_ln = 0.138_671_88_f32;
+        let raw_post_ln = 0.851_562_5_f32;
+        let raw_q_norm = 1.578_125_f32;
+        let raw_k_norm = -0.25_f32;
+
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| abyss::quant::f32_to_bf16_rne(*v).to_le_bytes())
+                .collect()
+        };
+        let bf16_pattern = |n: usize, seed: f32| -> Vec<u8> {
+            let v: Vec<f32> = (0..n)
+                .map(|k| ((k as f32) * 0.07 + seed).sin() * 0.5)
+                .collect();
+            bf16_bytes(&v)
+        };
+
+        let fc_bytes = bf16_pattern(embd * n_targets * embd, 0.1);
+        let mut entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::with_capacity(81);
+        entries.push(("fc.weight".into(), "BF16", vec![embd, n_targets * embd], fc_bytes.clone()));
+        entries.push(("hidden_norm.weight".into(), "BF16", vec![embd], bf16_bytes(&vec![raw_hidden_norm; embd])));
+        entries.push(("norm.weight".into(), "BF16", vec![embd], bf16_bytes(&vec![raw_out_norm; embd])));
+        entries.push(("candidate_selector.hidden_projection.weight".into(), "BF16", vec![sel_rank, embd], bf16_pattern(sel_rank * embd, 0.2)));
+        entries.push(("candidate_selector.predecessor_codebook".into(), "BF16", vec![vocab, sel_rank], bf16_pattern(vocab * sel_rank, 0.3)));
+        entries.push(("candidate_selector.successor_codebook".into(), "BF16", vec![vocab, sel_rank], bf16_pattern(vocab * sel_rank, 0.4)));
+
+        let base_vals: Vec<f32> = (0..(2 * conv_k * embd)).map(|k| (k as f32) * 0.125 - 1.0).collect();
+        for i in 0..n_layers {
+            let lp = format!("layers.{i}.");
+            entries.push((format!("{lp}input_layernorm.weight"), "BF16", vec![embd], bf16_bytes(&vec![raw_in_ln; embd])));
+            entries.push((format!("{lp}post_attention_layernorm.weight"), "BF16", vec![embd], bf16_bytes(&vec![raw_post_ln; embd])));
+            entries.push((format!("{lp}self_attn.q_norm.weight"), "BF16", vec![head_dim], bf16_bytes(&vec![raw_q_norm; head_dim])));
+            entries.push((format!("{lp}self_attn.k_norm.weight"), "BF16", vec![head_dim], bf16_bytes(&vec![raw_k_norm; head_dim])));
+            entries.push((format!("{lp}attention_conv.base_kernel"), "BF16", vec![2, conv_k, embd], bf16_bytes(&base_vals)));
+            entries.push((format!("{lp}mlp_conv.base_kernel"), "BF16", vec![2, conv_k, embd], bf16_bytes(&base_vals)));
+            entries.push((format!("{lp}attention_conv.kernel_projection.weight"), "BF16", vec![conv_proj_dim, embd], bf16_pattern(conv_proj_dim * embd, 1.0 + i as f32)));
+            entries.push((format!("{lp}mlp_conv.kernel_projection.weight"), "BF16", vec![conv_proj_dim, embd], bf16_pattern(conv_proj_dim * embd, 2.0 + i as f32)));
+            entries.push((format!("{lp}self_attn.q_proj.weight"), "BF16", vec![q_dim, embd], bf16_pattern(q_dim * embd, 3.0 + i as f32)));
+            entries.push((format!("{lp}self_attn.k_proj.weight"), "BF16", vec![kv_dim, embd], bf16_pattern(kv_dim * embd, 4.0 + i as f32)));
+            entries.push((format!("{lp}self_attn.v_proj.weight"), "BF16", vec![kv_dim, embd], bf16_pattern(kv_dim * embd, 5.0 + i as f32)));
+            entries.push((format!("{lp}self_attn.o_proj.weight"), "BF16", vec![embd, q_dim], bf16_pattern(embd * q_dim, 6.0 + i as f32)));
+            entries.push((format!("{lp}mlp.gate_proj.weight"), "BF16", vec![n_ff, embd], bf16_pattern(n_ff * embd, 7.0 + i as f32)));
+            entries.push((format!("{lp}mlp.up_proj.weight"), "BF16", vec![n_ff, embd], bf16_pattern(n_ff * embd, 8.0 + i as f32)));
+            entries.push((format!("{lp}mlp.down_proj.weight"), "BF16", vec![embd, n_ff], bf16_pattern(embd * n_ff, 9.0 + i as f32)));
+        }
+        assert_eq!(entries.len(), 81);
+        let st_path = dir.join("model.safetensors");
+        write_synthetic_safetensors(&st_path, &entries);
+
+        for (mode, input_path, fname, exp_primary, exp_protected, exp_tag) in [
+            (
+                Qwen4DFlash2Mode::Q8,
+                dir.clone(),
+                "qwen4_dflash2_q8.gguf",
+                GgmlType::Q8_0,
+                GgmlType::Q8_0,
+                "QWEN4_DFLASH2_Q8_0",
+            ),
+            (
+                Qwen4DFlash2Mode::Q5,
+                st_path.clone(),
+                "qwen4_dflash2_q5.gguf",
+                GgmlType::AbyssQ5_128Z6,
+                GgmlType::Q8_0,
+                "QWEN4_DFLASH2_Q5",
+            ),
+            (
+                Qwen4DFlash2Mode::Bf16,
+                dir.clone(),
+                "qwen4_dflash2_bf16.gguf",
+                GgmlType::BF16,
+                GgmlType::BF16,
+                "QWEN4_DFLASH2_BF16",
+            ),
+        ] {
+            let out_path = dir.join(fname);
+            pack_qwen4_dflash2_safetensors(&Qwen4DFlash2PackConfig {
+                input: input_path,
+                output: out_path.clone(),
+                mode,
+                threads: 2,
+                dry_run: false,
+            })
+            .unwrap();
+
+            let multi = MultiGgufFile::open(&out_path).unwrap();
+            assert_eq!(multi.tensor_count(), 81);
+            let meta = multi.metadata();
+
+            assert_eq!(meta.get("general.architecture").and_then(|v| v.as_str()), Some("dflash"));
+            assert_eq!(meta.get("general.name").and_then(|v| v.as_str()), Some("Qwen4-35B-A3B-DFlash2"));
+            assert_eq!(meta.get("abyss.quant_format").and_then(|v| v.as_str()), Some(exp_tag));
+            assert_eq!(meta.get("dflash.target_architecture").and_then(|v| v.as_str()), Some("qwen4moe"));
+            assert_eq!(meta.get("dflash.block_count").and_then(|v| v.as_usize()), Some(5));
+            assert_eq!(meta.get("dflash.embedding_length").and_then(|v| v.as_usize()), Some(embd));
+            assert_eq!(meta.get("dflash.feed_forward_length").and_then(|v| v.as_usize()), Some(n_ff));
+            assert_eq!(meta.get("dflash.attention.head_count").and_then(|v| v.as_usize()), Some(n_head));
+            assert_eq!(meta.get("dflash.attention.head_count_kv").and_then(|v| v.as_usize()), Some(n_head_kv));
+            assert_eq!(meta.get("dflash.attention.key_length").and_then(|v| v.as_usize()), Some(head_dim));
+            assert_eq!(meta.get("dflash.attention.value_length").and_then(|v| v.as_usize()), Some(head_dim));
+            assert_eq!(meta.get("dflash.attention.layer_norm_rms_epsilon").and_then(|v| v.as_f32()), Some(1e-6));
+            assert_eq!(meta.get("dflash.attention.sliding_window").and_then(|v| v.as_usize()), Some(2048));
+            assert_eq!(meta.get("dflash.sliding_window").and_then(|v| v.as_usize()), Some(2048));
+            assert_eq!(meta.get("dflash.rope.freq_base").and_then(|v| v.as_f32()), Some(10_000_000.0));
+            assert_eq!(meta.get("dflash.rope_theta").and_then(|v| v.as_f32()), Some(10_000_000.0));
+            assert_eq!(meta.get("dflash.rope.dimension_count").and_then(|v| v.as_usize()), Some(head_dim));
+            assert_eq!(meta.get("dflash.is_causal").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(meta.get("dflash.use_gemma_norm").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(meta.get("dflash.block_size").and_then(|v| v.as_usize()), Some(8));
+            assert_eq!(meta.get("dflash.conv_kernel_size").and_then(|v| v.as_usize()), Some(2));
+            assert_eq!(meta.get("dflash.conv_group_size").and_then(|v| v.as_usize()), Some(16));
+            assert_eq!(meta.get("dflash.selector_rank").and_then(|v| v.as_usize()), Some(sel_rank));
+            assert_eq!(meta.get("dflash.selector_top_k").and_then(|v| v.as_usize()), Some(16));
+            assert_eq!(meta.get("dflash.output_multiplier").and_then(|v| v.as_f32()), Some(1.0));
+            assert_eq!(meta.get("dflash.selector_softcap").and_then(|v| v.as_f32()), Some(0.0));
+            assert_eq!(meta.get("dflash.final_logit_softcapping").and_then(|v| v.as_f32()), Some(0.0));
+            assert_eq!(
+                meta.get("dflash.target_layers").and_then(|v| v.as_usize_vec()),
+                Some(target_ids.to_vec())
+            );
+            assert_eq!(
+                meta.get("dflash.target_layer_ids").and_then(|v| v.as_usize_vec()),
+                Some(target_ids.to_vec())
+            );
+            assert_eq!(meta.get("dflash.num_target_layers").and_then(|v| v.as_usize()), Some(40));
+            assert_eq!(meta.get("dflash.vocab_size").and_then(|v| v.as_usize()), Some(vocab));
+            assert_eq!(meta.get("dflash.mask_token_id").and_then(|v| v.as_u32()), Some(248_077));
+            assert_eq!(meta.get("tokenizer.ggml.mask_token_id").and_then(|v| v.as_u32()), Some(248_077));
+
+            // Global tensor dtypes & shapes
+            assert_eq!(multi.get_tensor("fc.weight").unwrap().info.dtype, exp_primary);
+            assert_eq!(multi.get_tensor("fc.weight").unwrap().info.dims, vec![n_targets * embd, embd]);
+            assert_eq!(multi.get_tensor("enc.output_norm.weight").unwrap().info.dtype, GgmlType::F32);
+            assert_eq!(multi.get_tensor("output_norm.weight").unwrap().info.dtype, GgmlType::F32);
+            assert_eq!(multi.get_tensor("selector_hidden.weight").unwrap().info.dtype, exp_protected);
+            assert_eq!(multi.get_tensor("selector_predecessor.weight").unwrap().info.dtype, exp_protected);
+            assert_eq!(multi.get_tensor("selector_successor.weight").unwrap().info.dtype, exp_protected);
+
+            // Verify RAW `w` (NEVER `1+w`!) on global norms
+            let hn = multi.tensor_to_f32_vec("enc.output_norm.weight").unwrap();
+            assert!((hn[0] - raw_hidden_norm).abs() < 1e-6, "enc.output_norm got {}", hn[0]);
+            let on = multi.tensor_to_f32_vec("output_norm.weight").unwrap();
+            assert!((on[0] - raw_out_norm).abs() < 1e-6, "output_norm got {}", on[0]);
+
+            // Verify bit-exact BF16 copy in lossless bf16 mode
+            if mode == Qwen4DFlash2Mode::Bf16 {
+                let (_, raw_bytes) = multi.tensor_bytes("fc.weight").unwrap();
+                assert_eq!(raw_bytes, fc_bytes.as_slice());
+            }
+
+            // Per-layer dtypes, shapes, raw norms, and un-transposed base_kernel
+            for il in 0..n_layers {
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_norm.weight")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_norm.weight")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_q_norm.weight")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_k_norm.weight")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_conv_base")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_conv_base")).unwrap().info.dims, vec![embd, conv_k, 2]);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_conv_base")).unwrap().info.dtype, GgmlType::F32);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_conv_base")).unwrap().info.dims, vec![embd, conv_k, 2]);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_conv_proj.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_conv_proj.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_q.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_k.weight")).unwrap().info.dtype, exp_protected);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_v.weight")).unwrap().info.dtype, exp_protected);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.attn_output.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_gate.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_up.weight")).unwrap().info.dtype, exp_primary);
+                assert_eq!(multi.get_tensor(&format!("blk.{il}.ffn_down.weight")).unwrap().info.dtype, exp_primary);
+
+                let in_ln = multi.tensor_to_f32_vec(&format!("blk.{il}.attn_norm.weight")).unwrap();
+                let post_ln = multi.tensor_to_f32_vec(&format!("blk.{il}.ffn_norm.weight")).unwrap();
+                let qn = multi.tensor_to_f32_vec(&format!("blk.{il}.attn_q_norm.weight")).unwrap();
+                let kn = multi.tensor_to_f32_vec(&format!("blk.{il}.attn_k_norm.weight")).unwrap();
+                assert!((in_ln[0] - raw_in_ln).abs() < 1e-6);
+                assert!((post_ln[0] - raw_post_ln).abs() < 1e-6);
+                assert!((qn[0] - raw_q_norm).abs() < 1e-6);
+                assert!((kn[0] - raw_k_norm).abs() < 1e-6);
+
+                let conv0 = multi.tensor_to_f32_vec(&format!("blk.{il}.attn_conv_base")).unwrap();
+                assert_eq!(conv0.len(), 2 * conv_k * embd);
+                assert_eq!(conv0[0], -1.0);
+                assert_eq!(conv0[1], -0.875);
+                assert_eq!(conv0[embd], (embd as f32) * 0.125 - 1.0);
+            }
+        }
+
+        // Strict 81/81 audit: adding 1 unmapped tensor must fail loudly
+        let mut extra_entries = entries.clone();
+        extra_entries.push((
+            "mystery.unmapped.weight".into(),
+            "BF16",
+            vec![4],
+            bf16_bytes(&[1.0; 4]),
+        ));
+        let bad_st = dir.join("bad_extra.safetensors");
+        write_synthetic_safetensors(&bad_st, &extra_entries);
+        let err = pack_qwen4_dflash2_safetensors(&Qwen4DFlash2PackConfig {
+            input: bad_st,
+            output: dir.join("should_fail.gguf"),
+            mode: Qwen4DFlash2Mode::Q8,
+            threads: 2,
+            dry_run: true,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("unmapped") && err.contains("mystery.unmapped.weight"),
+            "unexpected audit error: {}",
+            err
+        );
+
+        // Guard: use_gemma_norm=true must fail loudly
+        let gemma_dir = dir.join("gemma_norm_true");
+        fs::create_dir_all(&gemma_dir).unwrap();
+        fs::write(
+            gemma_dir.join("config.json"),
+            config_json.replace("\"use_gemma_norm\": false", "\"use_gemma_norm\": true"),
+        )
+        .unwrap();
+        let gemma_err =
+            parse_qwen4_dflash2_config_and_metadata(&gemma_dir, Qwen4DFlash2Mode::Q8).err().unwrap();
+        assert!(gemma_err.contains("use_gemma_norm=true"), "got {}", gemma_err);
+
+        // Auto-detection tests: exact match only for DFlash2DraftModel + hidden_size=2048 + targets=[19,23,27,31,35]
+        assert!(!is_qwen4_dflash2_hf_dir(&dir), "hidden_size=128 should not auto-detect");
+        let auto_ok_dir = dir.join("auto_ok");
+        fs::create_dir_all(&auto_ok_dir).unwrap();
+        fs::write(
+            auto_ok_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":2048,"dflash_config":{"target_layer_ids":[19,23,27,31,35]}}"#,
+        )
+        .unwrap();
+        assert!(is_qwen4_dflash2_hf_dir(&auto_ok_dir));
+        assert!(!is_qwen4_hf_dir(&auto_ok_dir));
+
+        let auto_inkling_dir = dir.join("auto_inkling");
+        fs::create_dir_all(&auto_inkling_dir).unwrap();
+        fs::write(
+            auto_inkling_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":2304,"dflash_config":{"target_layer_ids":[5,23,41,48]}}"#,
+        )
+        .unwrap();
+        assert!(!is_qwen4_dflash2_hf_dir(&auto_inkling_dir));
+
+        let auto_flash_next_dir = dir.join("auto_flash_next");
+        fs::create_dir_all(&auto_flash_next_dir).unwrap();
+        fs::write(
+            auto_flash_next_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"hidden_size":2560,"dflash_config":{"target_layer_ids":[6,16,26,36,46]}}"#,
+        )
+        .unwrap();
+        assert!(!is_qwen4_dflash2_hf_dir(&auto_flash_next_dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_qwen4_dflash2_real_cached_snapshot_if_present() {
+        let Some(home) = env::var_os("HOME") else {
+            return;
+        };
+        let hub = PathBuf::from(home)
+            .join(".cache/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-Dflash2/snapshots");
+        let Ok(rd) = fs::read_dir(&hub) else {
+            return;
+        };
+        let snap_dir = rd
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("config.json").is_file() && p.join("model.safetensors").is_file());
+        let Some(snap_dir) = snap_dir else {
+            return;
+        };
+
+        assert!(is_qwen4_dflash2_hf_dir(&snap_dir));
+        assert!(!is_qwen4_hf_dir(&snap_dir));
+
+        let (parsed, kvs) =
+            parse_qwen4_dflash2_config_and_metadata(&snap_dir, Qwen4DFlash2Mode::Q8).unwrap();
+        assert_eq!(parsed.n_layers, 5);
+        assert_eq!(parsed.hidden_size, 2048);
+        assert_eq!(parsed.intermediate_size, 6144);
+        assert_eq!(parsed.n_head, 16);
+        assert_eq!(parsed.n_head_kv, 2);
+        assert_eq!(parsed.head_dim, 128);
+        assert_eq!(parsed.vocab_size, 248_320);
+        assert_eq!(parsed.conv_kernel_size, 2);
+        assert_eq!(parsed.conv_group_size, 16);
+        assert_eq!(parsed.selector_rank, 256);
+        assert_eq!(parsed.rope_theta, 10_000_000.0);
+        assert!(parsed.is_causal);
+        assert!(!parsed.use_gemma_norm);
+        assert_eq!(parsed.target_layer_ids, vec![19, 23, 27, 31, 35]);
+
+        assert_eq!(kvs.get("general.architecture").and_then(|v| v.as_str()), Some("dflash"));
+        assert_eq!(kvs.get("dflash.target_architecture").and_then(|v| v.as_str()), Some("qwen4moe"));
+        assert_eq!(kvs.get("dflash.rope.freq_base").and_then(|v| v.as_f32()), Some(10_000_000.0));
+        assert_eq!(kvs.get("dflash.rope_theta").and_then(|v| v.as_f32()), Some(10_000_000.0));
+        assert_eq!(kvs.get("dflash.is_causal").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(kvs.get("dflash.use_gemma_norm").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(kvs.get("dflash.mask_token_id").and_then(|v| v.as_u32()), Some(248_077));
+        assert_eq!(kvs.get("tokenizer.ggml.mask_token_id").and_then(|v| v.as_u32()), Some(248_077));
+        assert_eq!(kvs.get("dflash.block_size").and_then(|v| v.as_usize()), Some(8));
+        assert_eq!(kvs.get("dflash.sliding_window").and_then(|v| v.as_usize()), Some(2048));
+        assert_eq!(kvs.get("dflash.attention.sliding_window").and_then(|v| v.as_usize()), Some(2048));
+        assert_eq!(kvs.get("dflash.conv_kernel_size").and_then(|v| v.as_usize()), Some(2));
+        assert_eq!(kvs.get("dflash.conv_group_size").and_then(|v| v.as_usize()), Some(16));
+        assert_eq!(kvs.get("dflash.selector_rank").and_then(|v| v.as_usize()), Some(256));
+        assert_eq!(kvs.get("dflash.selector_top_k").and_then(|v| v.as_usize()), Some(16));
+        assert_eq!(kvs.get("dflash.output_multiplier").and_then(|v| v.as_f32()), Some(1.0));
+        assert_eq!(
+            kvs.get("dflash.target_layers").and_then(|v| v.as_usize_vec()),
+            Some(vec![19, 23, 27, 31, 35])
+        );
+        assert_eq!(
+            kvs.get("dflash.target_layer_ids").and_then(|v| v.as_usize_vec()),
+            Some(vec![19, 23, 27, 31, 35])
+        );
+
+        let st = SafetensorsFile::open(&snap_dir.join("model.safetensors")).unwrap();
+        assert_eq!(st.tensors.len(), 81);
+
+        for (mode, exp_primary_cnt, exp_q8_cnt, exp_bf16_cnt) in [
+            (Qwen4DFlash2Mode::Q8, 0usize, 49usize, 0usize),
+            (Qwen4DFlash2Mode::Q5, 36usize, 13usize, 0usize),
+            (Qwen4DFlash2Mode::Bf16, 0usize, 0usize, 49usize),
+        ] {
+            let emits = plan_qwen4_dflash2_safetensors(&st, &parsed, mode).unwrap();
+            assert_eq!(emits.len(), 81);
+            let f32_cnt = emits.iter().filter(|e| e.dst_dtype == GgmlType::F32).count();
+            let q5_cnt = emits.iter().filter(|e| e.dst_dtype == GgmlType::AbyssQ5_128Z6).count();
+            let q8_cnt = emits.iter().filter(|e| e.dst_dtype == GgmlType::Q8_0).count();
+            let bf16_cnt = emits.iter().filter(|e| e.dst_dtype == GgmlType::BF16).count();
+            assert_eq!(f32_cnt, 32);
+            assert_eq!(q5_cnt, exp_primary_cnt);
+            assert_eq!(q8_cnt, exp_q8_cnt);
+            assert_eq!(bf16_cnt, exp_bf16_cnt);
+
+            // Also run full dry-run packer path on the real cached snapshot!
+            pack_qwen4_dflash2_safetensors(&Qwen4DFlash2PackConfig {
+                input: snap_dir.clone(),
+                output: PathBuf::from("/tmp/abyss_pack_qwen4_dflash2_dryrun_unused.gguf"),
+                mode,
+                threads: 2,
+                dry_run: true,
+            })
+            .unwrap();
+        }
     }
 }
