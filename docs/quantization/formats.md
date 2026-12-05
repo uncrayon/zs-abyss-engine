@@ -62,29 +62,41 @@ We deliberately maintain two companion Flash-Next model families from the exact 
 export ABYSS_MODELS_DIR="/path/to/models"
 
 # 1. Inspect exact tensor plan & GiB layout without writing (--dry-run)
-./target/release/abyss_pack \
+abyss_pack \
   --input "$ABYSS_MODELS_DIR/qwen3.8-flash-next-bf16/Qwen3.8-Flash-Next-BF16-00001-of-00007.gguf" \
   --output /tmp/dryrun.gguf --format q4 --upgrade-edge-layers --dry-run
 
-# 2. Flash-Next Q4-HQ (recommended default: 67.67 GiB GPU + 26.82 GiB NVMe PLE)
-./target/release/abyss_pack \
+# 2. Qwen4-35B-A3B direct from multi-shard HF safetensors (qwen4-q8, qwen4-q5-hq, qwen4-q4-hq, qwen4-bf16)
+abyss_pack pack-qwen4 \
+  --input "$ABYSS_MODELS_DIR/Qwen4-35B-A3B" \
+  --output "$ABYSS_MODELS_DIR/qwen4-35b-a3b-q8/Qwen4-35B-A3B-Q8_0.gguf" \
+  --preset qwen4-q8
+
+#    and RadixArk/Qwen4-35B-A3B-Dflash2 drafter (presets: q8, q5, bf16)
+abyss_pack --qwen4-dflash2 \
+  --input "$ABYSS_MODELS_DIR/Qwen4-35B-A3B-Dflash2" \
+  --output "$ABYSS_MODELS_DIR/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" \
+  --preset q8
+
+# 3. Flash-Next Q4-HQ (recommended default: 67.67 GiB GPU + 26.82 GiB NVMe PLE)
+abyss_pack \
   --input "$ABYSS_MODELS_DIR/qwen3.8-flash-next-bf16/Qwen3.8-Flash-Next-BF16-00001-of-00007.gguf" \
   --output "$ABYSS_MODELS_DIR/Qwen3.8-Flash-Next-Abyss-Native-Q4-HQ.gguf" \
   --format q4 --upgrade-edge-layers --imatrix "$ABYSS_MODELS_DIR/qwen38_flash_next_imatrix.gguf"
 
-# 3. Flash-Next Q5-HQ (max quality: 84.90 GiB GPU, 4.0503 PPL, 100.0/100 @ 250K)
-./target/release/abyss_pack \
+# 4. Flash-Next Q5-HQ (max quality: 84.90 GiB GPU, 4.0503 PPL, 100.0/100 @ 250K)
+abyss_pack \
   --input "$ABYSS_MODELS_DIR/qwen3.8-flash-next-bf16/Qwen3.8-Flash-Next-BF16-00001-of-00007.gguf" \
   --output "$ABYSS_MODELS_DIR/Qwen3.8-Flash-Next-Abyss-Native-Q5-HQ.gguf" \
   --format q5 --upgrade-edge-layers --imatrix "$ABYSS_MODELS_DIR/qwen38_flash_next_imatrix.gguf"
 
-# 4. Inkling-2-Mini Native-Q5-HQ (16.11 GiB, 0% MoE loss, < 30 s) & DFlash2-Q5 (370 MiB)
-./target/release/abyss_pack \
+# 5. Inkling-2-Mini Native-Q5-HQ (16.11 GiB, 0% MoE loss, < 30 s) & DFlash2-Q5 (370 MiB)
+abyss_pack \
   --input "$ABYSS_MODELS_DIR/inkling-2-mini/official/model-00001-of-00001.safetensors" \
   --output "$ABYSS_MODELS_DIR/Inkling-2-Mini-Native-Q5-HQ.gguf" \
   --format inkling-q5-hq
 
-./target/release/abyss_pack \
+abyss_pack \
   --input "$ABYSS_MODELS_DIR/inkling-2-mini/dflash2-official/model.safetensors" \
   --output "$ABYSS_MODELS_DIR/Inkling-2-Mini-DFlash2-Q5.gguf" \
   --format inkling-dflash2-q5

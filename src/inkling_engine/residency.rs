@@ -1819,11 +1819,14 @@ mod tests {
 
     #[test]
     fn test_inkling_audit_real_ud_q4_k_xl_gguf_if_present() {
-        let path = Path::new("/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-UD-Q4_K_XL.gguf");
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let path = Path::new(&models_dir).join("inkling-2-mini/gguf/Inkling-2-Mini-UD-Q4_K_XL.gguf");
         if !path.is_file() {
             return;
         }
-        let multi = MultiGgufFile::open(path).unwrap();
+        let multi = MultiGgufFile::open(&path).unwrap();
         let audit = audit_inkling_tensors(&multi).unwrap();
         assert!(
             audit.missing_tensors.is_empty(),
@@ -1850,6 +1853,10 @@ mod tests {
 
     #[test]
     fn test_inkling_packed_native_q5_and_q8_gguf_if_present() {
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let base = Path::new(&models_dir);
         let oracle_cases = std::env::var("ABYSS_TEST_INKLING_TOKENIZE_ORACLE")
             .ok()
             .map(PathBuf::from)
@@ -1859,21 +1866,22 @@ mod tests {
                 crate::openai_json::parse_json(&raw).unwrap()
             });
 
-        for (file_path, expected_attn_dt) in [
+        for (rel_path, expected_attn_dt) in [
             (
-                "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-Native-Q5.gguf",
+                "inkling-2-mini/gguf/Inkling-2-Mini-Native-Q5.gguf",
                 GgmlType::AbyssQ5_128Z6,
             ),
             (
-                "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-Native-Q8.gguf",
+                "inkling-2-mini/gguf/Inkling-2-Mini-Native-Q8.gguf",
                 GgmlType::Q8_0,
             ),
         ] {
-            let path = Path::new(file_path);
+            let path = base.join(rel_path);
+            let file_path = path.display().to_string();
             if !path.is_file() {
                 continue;
             }
-            let multi = MultiGgufFile::open(path).unwrap();
+            let multi = MultiGgufFile::open(&path).unwrap();
             let audit = audit_inkling_tensors(&multi).unwrap();
             assert!(
                 audit.missing_tensors.is_empty(),

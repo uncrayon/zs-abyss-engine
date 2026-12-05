@@ -1,6 +1,6 @@
 # Abyss Flash-Next: Clean-Slate Rust + Custom `gfx1151` HIP Engine for Qwen3.8-Flash-Next (`qwen4exp`, 177B MoE) + DFlash2
 
-- **Branch / Worktree:** `feat/qwen38-flash-next-rocm` (branched from Abyss `v2` `rust-qwen-engine` @ `2af2274`)
+- **Engine Scope:** Clean-slate isolated engine (`src/flash_next_engine/`, `kernels/qwen4exp_*.hip`, zero changes to `v2`)
 - **Platform:** GMKtec EVO-X2 128G — AMD Ryzen AI Max+ 395 (Strix Halo, Zen 5 16C/32T AVX-512, 123.5 GiB unified RAM) + Radeon 8060S iGPU (`gfx1151`, RDNA 3.5, 40 CUs, 2 GiB VRAM carveout + 118 GiB GTT unified LPDDR5X-8000, ROCm 7.2.2, Linux 7.0)
 - **Target Model:** `Qwen/Qwen3.8-Flash-Next` (`qwen4exp`, **176.94B** text params / **6.671B** active per token incl. LM head, 48 layers = 36 Gated DeltaNet + 12 QSA Sparse Full-Attention `24Q/2KV, D=256`, 48×512 top-10 MoE + Shared Expert, 4-stream Hyper-Connections, Layer-1 51.2B PLE N-gram table, `vocab=248,320`, `ctx=262,144`)
 - **Draft Model:** `incoai/Qwen3.8-Flash-Next-DFlash2` (`dflash`, 563.6M params = `334 MiB` `Q4_0` / `622 MiB` `Q8_0`, 5 non-causal `2048`-SWA layers, `block_size=8`, `mask_token_id=248077`, dynamic `conv2`, rank-256 selector)

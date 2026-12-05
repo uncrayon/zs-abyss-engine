@@ -1,12 +1,22 @@
 # Certified Benchmarks Overview
 
-Every benchmark below was collected sequentially on an idle **AMD Strix Halo 128 GB unified-memory system (Ryzen AI Max+ 395 + Radeon 8060S `gfx1151`, 40 CUs, 32 MiB MALL, 256 GB/s LPDDR5X-8000, ROCm 7.2.2)** with zero GPU contention, verified bit-exact parity checks, and verified clean post-exit GPU teardown.
+Every benchmark below was collected sequentially on an idle **AMD Strix Halo 128 GB unified-memory system (Ryzen AI Max+ 395 + Radeon 8060S `gfx1151`, 40 CUs, 32 MiB MALL, 256 GB/s LPDDR5X-8000, ROCm 7.2.2)** with zero GPU contention, verified bit-exact parity checks, and clean post-exit GPU teardown.
 
-For full stage-by-stage tables, kernel microbenchmarks, and engineering histories, see the three raw certification archives:
+### How to Read These Tables (Quick Glossary)
+
+- **`pp2048` / `tg128`:** Prompt-processing speed at `2,048` tokens / token-generation speed over `128` tokens (`c2048` / `c1024` = prefill chunk size).
+- **`M=1` vs `DFlash2` (`M=8` / `M=16`):** Serial single-token decoding vs. GPU-resident speculative decoding verifying `M` candidate tokens per target pass.
+- **`EXACT(N)`:** Bit-for-bit identical greedy token IDs over `N` generated tokens between `M=1` serial decode and speculative decode.
+- **250K Real Hermes Audit (Helios):** A 9-shard, ~250K-token multi-turn coding benchmark ("Helios Ledger") driven end-to-end by the **Hermes CLI** agent (`compression.enabled: false`), graded `0–100` across 12 public tests, 8 hidden tests, 9 **Early / Middle / Late (`E·M·L`)** retrieval canaries, and tool-call (`TC`) validity.
+- **Completed (`fin=stop`):** Accuracy among prompts that finished within the `64K` output token cap (distinct from raw score where truncated traces are counted wrong).
+- **Peak GTT:** Peak AMD Graphics Translation Table (GPU-accessible unified memory) measured via Linux DRM sysfs.
+
+For full stage-by-stage tables, kernel microbenchmarks, and engineering histories, see the raw certification archives:
 
 - [Inkling-2-Mini Engine Report](../reports/INKLING_2_MINI_ENGINE_REPORT.md)
 - [Qwen3.8-Flash-Next (177B) Engine Report](../reports/QWEN38_FLASH_NEXT_ENGINE_REPORT.md)
 - [Qwen3.8-27B (`v2`) Engine Report](../reports/QWEN38_27B_RUST_ENGINE_REPORT.md)
+- **Qwen4-35B-A3B (`qwen4moe`):** See the reproducible KV-cache matrix harness (`f16` / `q8_0` / `turbo4`, PyTorch parity, MTP, prefill, and `B=1..8` serving) in [Reproducing Benchmarks](reproducing.md#4-qwen4-35b-a3b-kv-matrix-suite-scriptsbenchmark_qwen4).
 
 ---
 
@@ -24,7 +34,7 @@ For full stage-by-stage tables, kernel microbenchmarks, and engineering historie
 | **Abyss `Native-Q5-HQ`** | `turbo4` | `1,852.4` / `1,754.1` | `1,758.2` | `40.08` | `67.66` | **EXACT(128)** | `17.16 GiB` |
 | **Abyss `Native-Q8`** | `q8_0` | `2,200.0` / `2,059.9` | `2,167.3` | `38.52` (`f16`) | `63.24` (`f16`) · `68.73` (`t4 Q4`) | **EXACT(128)** | `17.36 GiB` |
 
-*All `29/29` DFlash2 vs. serial greedy checks hit `EXACT(128)` bit-exact parity. `Native-Q5` (`2,211.5 tok/s` `pp2048` / `82.47 tok/s` DFlash2) beats `@qtnx_` (`2,000` / `64 tok/s`), AMD Loom (`1,857` / `64 tok/s`), and `llama.cpp b12623` ROCm (`5.41×` on identical `UD-Q4_K_XL`)!*
+*All `29/29` DFlash2 vs. serial greedy checks hit `EXACT(128)` bit-exact parity. `Native-Q5` (`2,211.5 tok/s` `pp2048` / `82.47 tok/s` DFlash2) outperforms `llama.cpp b12623` ROCm (`5.41×` on identical `UD-Q4_K_XL`), AMD Loom (`1,857` / `64 tok/s`), and published community Strix Halo references (`2,000` / `64 tok/s`).*
 
 ### Post-Fix WikiText-2 PPL (`152×2048`, `swa_kv_cap = 3072`), 250K Hermes & Official Evals
 

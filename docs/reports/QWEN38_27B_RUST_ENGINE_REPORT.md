@@ -1,6 +1,6 @@
 # Abyss v2: Clean-Slate Rust + Custom `gfx1151` HIP Engine for Qwen3.8-27B (`Q8_0`) + DFlash2
 
-- **Branch / PR:** `rust-qwen-engine` (PR #3 against `feat/qwen38-27b-evo-rocm`)
+- **Engine Scope:** Clean-slate isolated `v2` engine (`src/qwen38_engine/`, `kernels/qwen38_*.hip`)
 - **Platform:** GMKtec EVO-X2 128G — AMD Ryzen AI Max+ 395 (Strix Halo, Zen 5 16C/32T AVX-512) + Radeon 8060S iGPU (`gfx1151`, RDNA 3.5, 40 CUs, 2 GiB VRAM carveout + 118 GiB GTT unified LPDDR5X-8000, ROCm 7.2.2, Linux 7.0)
 - **Target Model:** `Qwen3.8-27B-Q8_0.gguf` (28 GiB, 64 layers = 48 Gated DeltaNet + 16 Full GQA `24Q/4KV, D=256`, `vocab=248,320`, `ctx=262,144`)
 - **Draft Model:** `Qwen3.8-27B-DFlash2-Q8_0-mrope.gguf` (2.0 GiB, 5 layers, 2048-token sliding window, dynamic `conv2`, rank-256 tree selector)

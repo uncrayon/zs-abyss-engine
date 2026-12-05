@@ -1,5 +1,5 @@
 site_name: zs-abyss-engine
-site_description: Zero-external-crate Rust + custom AMD gfx1151 ROCm/HIP inference engine for Qwen3.8-27B, Qwen3.8-Flash-Next 177B, and Inkling-2-Mini 26B Looped MoE.
+site_description: Zero-dependency Rust + custom AMD gfx1151 ROCm/HIP inference engine for Qwen4-35B-A3B, Inkling-2-Mini, Qwen3.8-Flash-Next 177B, and Qwen3.8-27B with continuous batching, DFlash2, MTP, and TurboQuant4.
 site_url: https://uncrayon.github.io/zs-abyss-engine/
 repo_name: uncrayon/zs-abyss-engine
 repo_url: https://github.com/uncrayon/zs-abyss-engine
@@ -99,10 +99,11 @@ nav:
       - CLI & Environment Knobs: getting-started/cli-and-env.md
   - Architecture:
       - System Overview: architecture/overview.md
-      - Qwen3.8-27B (v2 Dense): architecture/qwen38-27b.md
-      - Qwen3.8-Flash-Next (177B MoE): architecture/qwen38-flash-next.md
+      - Qwen4-35B-A3B (35B MoE): architecture/qwen4-35b-a3b.md
       - Inkling-2-Mini (Looped MoE): architecture/inkling-2-mini.md
-      - Continuous Batching (RFC): architecture/continuous-batching-spec.md
+      - Qwen3.8-Flash-Next (177B MoE): architecture/qwen38-flash-next.md
+      - Qwen3.8-27B (v2 Dense): architecture/qwen38-27b.md
+      - Continuous Batching: architecture/continuous-batching-spec.md
   - GPU Kernels:
       - AMD gfx1151 HIP Guide: kernels/gfx1151-guide.md
       - MoE & Looped Kernels: kernels/moe-and-looped.md

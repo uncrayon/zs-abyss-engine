@@ -1912,30 +1912,34 @@ mod tests {
 
     #[test]
     fn test_audit_custom_abyss_mix_and_native_models_zero_missing() {
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let base = Path::new(&models_dir);
         let models = [
             (
                 "Abyss-Mix-Q4",
-                "/srv/models/qwen3.8-flash-next-abyss-mix-q4/Qwen3.8-Flash-Next-Abyss-Mix-Q4-00001-of-00007.gguf",
+                "qwen3.8-flash-next-abyss-mix-q4/Qwen3.8-Flash-Next-Abyss-Mix-Q4-00001-of-00007.gguf",
             ),
             (
                 "Abyss-Mix-Q5",
-                "/srv/models/qwen3.8-flash-next-abyss-mix-q5/Qwen3.8-Flash-Next-Abyss-Mix-Q5-00001-of-00007.gguf",
+                "qwen3.8-flash-next-abyss-mix-q5/Qwen3.8-Flash-Next-Abyss-Mix-Q5-00001-of-00007.gguf",
             ),
             (
                 "Abyss-Native-Q4",
-                "/srv/models/qwen3.8-flash-next-abyss-native-q4/Qwen3.8-Flash-Next-Abyss-Native-Q4-00001-of-00004.gguf",
+                "qwen3.8-flash-next-abyss-native-q4/Qwen3.8-Flash-Next-Abyss-Native-Q4-00001-of-00004.gguf",
             ),
             (
                 "Abyss-Native-Q5",
-                "/srv/models/qwen3.8-flash-next-abyss-native-q5/Qwen3.8-Flash-Next-Abyss-Native-Q5-00001-of-00004.gguf",
+                "qwen3.8-flash-next-abyss-native-q5/Qwen3.8-Flash-Next-Abyss-Native-Q5-00001-of-00004.gguf",
             ),
         ];
-        for (label, path_str) in models {
-            let p = Path::new(path_str);
+        for (label, rel_path) in models {
+            let p = base.join(rel_path);
             if !p.exists() {
                 continue;
             }
-            let multi = MultiGgufFile::open(p).unwrap_or_else(|e| panic!("open {}: {}", label, e));
+            let multi = MultiGgufFile::open(&p).unwrap_or_else(|e| panic!("open {}: {}", label, e));
             let audit =
                 audit_flash_next_tensors(&multi).unwrap_or_else(|e| panic!("audit {}: {}", label, e));
             assert_eq!(audit.total_expected_tensors, 1224, "{}", label);

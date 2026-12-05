@@ -1732,11 +1732,14 @@ mod tests {
 
     #[test]
     fn test_inkling_tokenizer_against_official_json_if_present() {
-        let path = Path::new("/srv/models/inkling-2-mini/official/tokenizer.json");
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let path = Path::new(&models_dir).join("inkling-2-mini/official/tokenizer.json");
         if !path.is_file() {
             return;
         }
-        let tok = InklingTokenizer::from_hf_tokenizer_json(path).unwrap();
+        let tok = InklingTokenizer::from_hf_tokenizer_json(&path).unwrap();
         assert_eq!(tok.vocab_size(), 200_058);
         assert_eq!(tok.eos_token_id, 200_006);
         assert_eq!(tok.pad_token_id, 199_999);

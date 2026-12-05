@@ -2153,18 +2153,26 @@ mod tests {
 
     #[test]
     fn test_inkling_dflash2_real_packed_ggufs() {
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let base = Path::new(&models_dir);
         let target_spec = InklingSpec::default();
-        for fname in [
-            "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q8_0.gguf",
-            "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q5.gguf",
-            "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q4.gguf",
+        for rel in [
+            "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q8_0.gguf",
+            "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q5.gguf",
+            "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q4.gguf",
         ] {
-            let p = Path::new(fname);
+            let p = base.join(rel);
             if !p.is_file() {
                 continue;
             }
-            assert!(is_inkling_dflash2_gguf(p), "expected valid DFlash2 GGUF: {}", fname);
-            let gguf = GgufFile::open(p).unwrap();
+            assert!(
+                is_inkling_dflash2_gguf(&p),
+                "expected valid DFlash2 GGUF: {}",
+                p.display()
+            );
+            let gguf = GgufFile::open(&p).unwrap();
             let spec = InklingDraftSpec::from_gguf(&gguf).unwrap();
             spec.validate_against_target(&target_spec).unwrap();
             assert_eq!(spec.n_layers, 5);

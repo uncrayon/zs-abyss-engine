@@ -7283,12 +7283,29 @@ fn print_usage() {
            --no-isolate-ple         Do not isolate per_layer_token_embd.weight onto its own dedicated final shard\n\
            --shard-gib <F>          Max shard size in GiB [default: 4.0 for Qwen4, 45.0 for GGUF->GGUF]\n\
            --threads <N>            Worker threads [default: available CPU cores]\n\
-           --dry-run                Inspect tensor plan & shard layout without writing"
+           --dry-run                Inspect tensor plan & shard layout without writing\n\
+           -h, --help               Show this help message\n\
+           -V, --version            Print version"
     );
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() <= 1 {
+        print_usage();
+        return;
+    }
+    match args[1].as_str() {
+        "help" => {
+            print_usage();
+            return;
+        }
+        "version" | "-V" | "--version" => {
+            println!("abyss_pack {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
     let default_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8);
@@ -7522,6 +7539,10 @@ fn main() {
             "--dry-run" => dry_run = true,
             "--help" | "-h" => {
                 print_usage();
+                return;
+            }
+            "--version" | "-V" => {
+                println!("abyss_pack {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             other => {
@@ -8530,26 +8551,31 @@ mod tests {
 
     #[test]
     fn test_inkling_dflash2_real_packed_ggufs_if_present() {
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let base = PathBuf::from(models_dir);
         let cases = [
             (
-                "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q8_0.gguf",
+                "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q8_0.gguf",
                 GgmlType::Q8_0,
             ),
             (
-                "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q5.gguf",
+                "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q5.gguf",
                 GgmlType::AbyssQ5_128Z6,
             ),
             (
-                "/srv/models/inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q4.gguf",
+                "inkling-2-mini/gguf/Inkling-2-Mini-DFlash2-Q4.gguf",
                 GgmlType::AbyssQ4_128Z6,
             ),
         ];
-        for (path_s, exp_primary) in cases {
-            let p = Path::new(path_s);
+        for (rel_path, exp_primary) in cases {
+            let p = base.join(rel_path);
+            let path_s = p.display().to_string();
             if !p.is_file() {
                 continue;
             }
-            let multi = MultiGgufFile::open(p).unwrap();
+            let multi = MultiGgufFile::open(&p).unwrap();
             assert_eq!(multi.tensor_count(), 81, "expected 81 tensors in {}", path_s);
             let meta = multi.metadata();
             assert_eq!(meta.get("general.architecture").and_then(|v| v.as_str()), Some("dflash"));

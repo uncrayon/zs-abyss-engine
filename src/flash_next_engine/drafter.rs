@@ -2133,11 +2133,15 @@ mod tests {
 
     #[test]
     fn test_real_flash_next_dflash2_gguf_header_metadata() {
-        let p = Path::new("/srv/models/qwen3.8-flash-next-dflash2-gguf/qwen3.8-flash-next-dflash2-q4_0.gguf");
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let p = Path::new(&models_dir)
+            .join("qwen3.8-flash-next-dflash2-gguf/qwen3.8-flash-next-dflash2-q4_0.gguf");
         if !p.exists() {
             return;
         }
-        let gguf = GgufFile::open(p).expect("open Flash-Next DFlash2 Q4_0 GGUF");
+        let gguf = GgufFile::open(&p).expect("open Flash-Next DFlash2 Q4_0 GGUF");
         let spec = FlashNextDraftSpec::from_gguf(&gguf).expect("parse FlashNextDraftSpec");
         assert_eq!(spec.n_layers, 5);
         assert_eq!(spec.embd, 2560);

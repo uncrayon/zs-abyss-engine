@@ -1,6 +1,6 @@
 # AMD RDNA 3.5 (`gfx1151`) HIP Kernel Guide
 
-Every custom kernel in `zs-abyss-engine` (~50K LOC across 19 `.hip` translation units, **0 warnings, 0 VGPR/SGPR register spills, 0 `ScratchSize`**) is engineered from first principles around **AMD Strix Halo (`gfx1151`, RDNA 3.5)** hardware rooflines. Whether you are reading a HIP kernel for the first time or porting algorithms to NVIDIA CUDA, this guide explains the silicon model and every core optimization pattern.
+Every custom kernel in `zs-abyss-engine` (23 `.hip` translation units, **0 warnings, 0 VGPR/SGPR register spills, 0 `ScratchSize`**) is engineered from first principles around **AMD Strix Halo (`gfx1151`, RDNA 3.5)** hardware rooflines. Whether you are reading a HIP kernel for the first time or porting algorithms to NVIDIA CUDA, this guide explains the silicon model and every core optimization pattern.
 
 ---
 
@@ -76,6 +76,7 @@ In `build.rs`, fast GEMM/ops TUs compile with `-ffast-math` (locally pinning exa
 ### 5. Zero-Spill (`ScratchSize = 0`) & Zero-Atomic Discipline
 
 Every kernel in the flagship engines is verified via `-Wall -Wextra -Rpass-analysis=kernel-resource-usage`:
+- **Qwen4-35B-A3B (`4` TUs):** `qwen4_{ops,q8_moe,turbo4,dflash2}.hip` — `0` warnings, `0` spills, HIP-Graph-safe `M=1`, MTP, `DFlash2`, and `B<=8` batched decode.
 - **Flash-Next (`5` TUs):** `962/962` kernels, `0` warnings, `0` spills, **`0` FP32 `atomicAdd`**, **`0` Split-K `hipMemsetAsync`**.
 - **Inkling-2-Mini (`4` TUs):** `640/640` kernels, `0` warnings, `0` spills, `0` `ScratchSize`.
 - **Qwen3.8-27B (`4` TUs):** `0` warnings, `0` spills (`private_segment_fixed_size = 0`).

@@ -1,6 +1,6 @@
 # Sandbox
 
-This directory is reserved for experimental kernel prototypes, standalone microbenchmarks, and scratch validation harnesses that live outside the production inference engines (`src/qwen38_engine/`, `src/flash_next_engine/`, `src/inkling_engine/`) and core benchmark suites (`scripts/`).
+This directory is reserved for experimental kernel prototypes, standalone microbenchmarks, and scratch validation harnesses that live outside the production inference engines (`src/qwen4_engine/`, `src/inkling_engine/`, `src/flash_next_engine/`, `src/qwen38_engine/`) and core benchmark suites (`scripts/`).
 
 Guidelines for sandbox experiments:
 

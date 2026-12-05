@@ -44,13 +44,9 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            model_path: PathBuf::from("/srv/models/qwen3.8-27b-q8/Qwen3.8-27B-Q8_0.gguf"),
-            draft_model_path: Some(PathBuf::from(
-                "/srv/models/qwen3.8-27b-dflash2-q8/Qwen3.8-27B-DFlash2-Q8_0-mrope.gguf",
-            )),
-            mmproj_path: Some(PathBuf::from(
-                "/srv/models/qwen3.8-27b-q8/mmproj-Qwen3.8-27B-F16.gguf",
-            )),
+            model_path: PathBuf::new(),
+            draft_model_path: None,
+            mmproj_path: None,
             device_id: 0,
             tree_budget: 16,
             n_draft: 7,
@@ -62,7 +58,7 @@ impl Default for EngineConfig {
             cache_ram_mib: 32_768,
             checkpoint_every: 4096,
             max_checkpoints: 64,
-            slot_save_path: PathBuf::from("/tmp/abyss-slots"),
+            slot_save_path: std::env::temp_dir().join("abyss-slots"),
             aliases: vec![
                 "qwen3.8-27b-q8-dflash2".to_string(),
                 "qwen3.8-27b-q8-mtp".to_string(),

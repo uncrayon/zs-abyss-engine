@@ -1467,15 +1467,20 @@ mod tests {
     #[test]
     #[ignore]
     fn test_gpu_multiturn_prefix_cache_and_checkpoint_exact_parity() {
-        let model_path = Path::new("/srv/models/qwen3.8-27b-q8/Qwen3.8-27B-Q8_0.gguf");
-        let draft_path = Path::new("/srv/models/qwen3.8-27b-dflash2-q8/Qwen3.8-27B-DFlash2-Q8_0-mrope.gguf");
+        let Ok(models_dir) = std::env::var("ABYSS_TEST_MODELS_DIR") else {
+            return;
+        };
+        let base_dir = Path::new(&models_dir);
+        let model_path = base_dir.join("qwen3.8-27b-q8/Qwen3.8-27B-Q8_0.gguf");
+        let draft_path =
+            base_dir.join("qwen3.8-27b-dflash2-q8/Qwen3.8-27B-DFlash2-Q8_0-mrope.gguf");
         if !model_path.exists() || !rocm_device_available(0) {
             return;
         }
         let mut base = EngineConfig::default();
-        base.model_path = model_path.to_path_buf();
+        base.model_path = model_path;
         base.draft_model_path = if draft_path.exists() {
-            Some(draft_path.to_path_buf())
+            Some(draft_path)
         } else {
             None
         };

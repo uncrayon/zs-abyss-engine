@@ -26,8 +26,180 @@ enum EngineChoice {
     Legacy,
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
+const ABYSS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn build_backend_tag() -> &'static str {
+    if cfg!(abyss_rocm) {
+        "rocm"
+    } else {
+        "cpu"
+    }
+}
+
+fn print_version() {
+    println!("abyss {} ({})", ABYSS_VERSION, build_backend_tag());
+}
+
+fn print_usage() {
+    println!(
+        "\
+abyss {ver} ({backend}) — Zero-dependency Rust + AMD ROCm/HIP LLM inference engine
+
+USAGE:
+    abyss --model <path.gguf> [OPTIONS]
+    abyss serve [host:port] --model <path.gguf> [OPTIONS]
+    abyss run --model <path.gguf> --prompt <text> [OPTIONS]
+    abyss self-test
+
+SUBCOMMANDS:
+    serve [host:port]           Start the OpenAI-compatible HTTP/SSE server
+    run                         Run one-shot generation (default when --serve is omitted)
+    self-test                   Run synthetic GPU/CPU self-test (no model weights needed)
+    help                        Show this help message
+    version                     Print version and build backend
+
+MODEL & ENGINE:
+    -m, --model <path>          Primary GGUF file (or shard 1 of N; siblings auto-discovered)
+    -md, --draft-model <path>   DFlash2 speculative drafter GGUF (or 'none')
+        --mmproj <path>         Vision projector GGUF for Qwen3-VL (or 'none')
+        --engine <mode>         auto | qwen4 | inkling | flash-next | v2 | legacy [default: auto]
+        --self-test             Same as 'abyss self-test'
+
+SERVER & CONTINUOUS BATCHING:
+        --serve [host:port]     Launch OpenAI HTTP/SSE server (/v1/chat/completions, /v1/responses)
+        --host <addr>           Bind address [default: 127.0.0.1]
+        --port <u16>            TCP port [default: 18080]
+    -a, --alias <csv>           Comma-separated model aliases advertised on /v1/models
+        --max-seqs <1..8>       Max concurrent active sequences [default: 8]
+        --kv-pool-gb <GiB>      GPU paged KV pool budget (auto-sized per engine if omitted)
+        --ram-checkpoint-gb <G> Host-RAM recurrent prefix checkpoint budget
+        --prefill-chunk <N>     Interleaved prefill chunk tokens (64..=2048) [default: 512]
+        --cache-idle-ttl <sec>  Idle TTL for radix leaf eviction [default: 300]
+
+CONTEXT, KV CACHE & MEMORY:
+    -ctk, -ctv, --kv-type <t>   Attention KV format: f16 | q8_0 | turbo4 [default: q8_0]
+    -c, --ctx-size <tokens>     Maximum context length [default: 262144; 32768 on Qwen4 CLI]
+        --cache-ram <MiB>       Host-RAM recurrent checkpoint budget in MiB [default: 32768]
+        --checkpoint-every <N>  Recurrent checkpoint interval in tokens [default: 4096]
+        --slot-save-path <dir>  Directory for /slots/* state archives
+        --dn-state-f16          Store Gated DeltaNet state in FP16 (Flash-Next / Qwen4)
+        --ple-in-ram            Prefault Layer-1 PLE table into host RAM (Flash-Next / Qwen4)
+        --ple-nvme              Keep Layer-1 PLE table NVMe-lazy on CPU (Qwen4)
+        --slabs                 Pack Qwen4 weights into <=4 GiB hipMalloc slabs
+
+SPECULATIVE DECODING (DFLASH2 / MTP):
+        --no-draft              Disable speculative drafting (DFlash2 and MTP)
+        --draft-len <1..8|auto> Linear chain length or 'auto' confidence truncation [default: 8]
+        --adaptive-draft        Enable confidence-adaptive draft length truncation
+        --no-adaptive-draft     Disable confidence-adaptive draft length truncation
+        --mtp / --no-mtp        Enable or disable native 1-layer MTP drafting (Qwen4)
+        --mtp-steps <1..4>      Number of MTP speculative steps (Qwen4) [default: 3]
+        --tree-budget <N>       Speculative tree node budget (Qwen3.8-27B) [default: 16]
+        --tree-temp <f32>       Tree calibration temperature (Qwen3.8-27B) [default: 1.65]
+
+SAMPLING, PROMPTING & EVALUATION:
+    -p, --prompt <text>         One-shot prompt text
+    -f, --prompt-file <path>    Load one-shot prompt from a file
+        --raw                   Skip chat template formatting
+    -n, --n-predict <N>         Maximum tokens to generate [default: 128; 4096 in serve]
+        --temp <f32>            Sampling temperature (0.0 = greedy) [default: 1.0]
+        --top-p <f32>           Nucleus sampling threshold [default: 0.95]
+        --top-k <u32>           Top-k sampling cutoff
+        --repeat-penalty <f32>  Repetition penalty multiplier
+        --seed <u64>            PRNG seed for sampling and rejection sampling
+        --no-rejection          Disable lossless speculative rejection sampling (debug only)
+        --reasoning-effort <l>  Reasoning effort (e.g. off/none, low, medium, high, xhigh, max)
+        --print-token-ids       Print generated token IDs to stderr
+        --bench-prompt-ids <p>  Pre-tokenized prompt IDs file for deterministic benchmarking
+        --ppl <file>            Run sliding-window perplexity evaluation
+        --ppl-ctx <N>           Context window for --ppl
+        --ppl-chunks <N>        Limit number of --ppl chunks (0 = full file)
+
+META:
+    -h, --help                  Show this help message
+    -V, --version               Print version and build backend
+
+EXAMPLES:
+    abyss self-test
+    abyss serve 127.0.0.1:8080 -m /path/to/model.gguf --kv-type q8_0 --alias my-model
+    abyss -m /path/to/model.gguf -p \"Explain Walsh-Hadamard rotation in 3 bullets.\" -n 256",
+        ver = ABYSS_VERSION,
+        backend = build_backend_tag(),
+    );
+}
+
+#[derive(Debug)]
+struct ParsedCli {
+    cfg: EngineConfig,
+    srv_cfg: ServerConfig,
+    prompt: String,
+    n_predict: usize,
+    self_test: bool,
+    serve_mode: bool,
+    use_chat_template: bool,
+    tree_temp: Option<f32>,
+    cli_top_k: Option<u32>,
+    cli_repeat_penalty: Option<f32>,
+    bench_prompt_ids: Option<PathBuf>,
+    cli_no_draft: bool,
+    draft_model_explicit: bool,
+    cli_draft_len: usize,
+    cli_adaptive_draft: bool,
+    ppl_file: Option<PathBuf>,
+    ppl_chunks: usize,
+    ppl_ctx: Option<usize>,
+    ctx_size_explicit: bool,
+    cache_ram_explicit: bool,
+    cli_max_seqs: usize,
+    cli_kv_pool_gb: Option<f64>,
+    cli_ram_checkpoint_gb: Option<f64>,
+    cli_prefill_chunk: usize,
+    cli_cache_idle_ttl_secs: u64,
+    ple_in_ram: bool,
+    ple_nvme: bool,
+    qwen4_slabs: bool,
+    cli_mtp_enabled: Option<bool>,
+    cli_mtp_steps: Option<usize>,
+    dn_state_is_f16: bool,
+    print_token_ids: bool,
+    raw_reasoning_effort: Option<String>,
+    engine_choice: EngineChoice,
+}
+
+#[derive(Debug)]
+enum CliAction {
+    Help,
+    Version,
+    Run(Box<ParsedCli>),
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("option '{}' requires a value", flag))
+}
+
+fn parse_engine_choice(v: &str) -> Result<EngineChoice, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(EngineChoice::Auto),
+        "legacy" => Ok(EngineChoice::Legacy),
+        "v2" | "qwen38" => Ok(EngineChoice::V2),
+        "qwen4" | "qwen4moe" => Ok(EngineChoice::Qwen4),
+        "flash-next" | "flash_next" | "qwen4exp" => Ok(EngineChoice::FlashNext),
+        "inkling" | "inkling2" | "inkling2_loop" | "inkling-2" => Ok(EngineChoice::Inkling),
+        other => Err(format!(
+            "unknown --engine '{}' (expected auto, qwen4, inkling, flash-next, v2, or legacy)",
+            other
+        )),
+    }
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    if args.len() <= 1 {
+        return Ok(CliAction::Help);
+    }
+
     let mut cfg = EngineConfig::default();
     let mut srv_cfg = ServerConfig::default();
     let mut prompt =
@@ -43,6 +215,7 @@ fn main() {
     let mut bench_prompt_ids: Option<PathBuf> = None;
     let mut cli_no_draft = false;
     let mut draft_model_explicit = false;
+    let mut model_explicit = false;
     let mut cli_draft_len: usize = 8;
     let mut cli_adaptive_draft = false;
     let mut ppl_file: Option<PathBuf> = None;
@@ -71,146 +244,150 @@ fn main() {
         .unwrap_or(false);
     let mut print_token_ids = false;
     let mut raw_reasoning_effort: Option<String> = None;
-    let mut engine_choice = match env::var("ABYSS_ENGINE").as_deref() {
-        Ok("legacy") => EngineChoice::Legacy,
-        Ok("v2") | Ok("qwen38") => EngineChoice::V2,
-        Ok("qwen4") | Ok("qwen4moe") => EngineChoice::Qwen4,
-        Ok("flash-next") | Ok("flash_next") | Ok("qwen4exp") => EngineChoice::FlashNext,
-        Ok("inkling") | Ok("inkling2") | Ok("inkling2_loop") | Ok("inkling-2") => {
-            EngineChoice::Inkling
-        }
+    let mut engine_choice = match env::var("ABYSS_ENGINE") {
+        Ok(v) if !v.trim().is_empty() => parse_engine_choice(&v).unwrap_or(EngineChoice::Auto),
         _ => EngineChoice::Auto,
     };
 
     let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--model" | "-m" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.model_path = PathBuf::from(v);
+    match args[1].as_str() {
+        "help" => return Ok(CliAction::Help),
+        "version" => return Ok(CliAction::Version),
+        "self-test" => {
+            self_test = true;
+            i = 2;
+        }
+        "run" => {
+            i = 2;
+        }
+        "serve" => {
+            serve_mode = true;
+            i = 2;
+            if let Some(next) = args.get(i) {
+                if !next.starts_with('-') && next.contains(':') {
+                    if let Some((h, p)) = next.split_once(':') {
+                        srv_cfg.host = h.to_string();
+                        srv_cfg.port = p.parse().map_err(|_| {
+                            format!("invalid port in serve address '{}'", next)
+                        })?;
+                    }
+                    i += 1;
                 }
+            }
+        }
+        _ => {}
+    }
+
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--model" | "-m" => {
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.model_path = PathBuf::from(v);
+                model_explicit = true;
             }
             "--draft-model" | "-md" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    draft_model_explicit = true;
-                    cfg.draft_model_path = if v == "none" {
-                        None
-                    } else {
-                        Some(PathBuf::from(v))
-                    };
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                draft_model_explicit = true;
+                cfg.draft_model_path = if v == "none" {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
             }
             "--mmproj" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.mmproj_path = if v == "none" {
-                        None
-                    } else {
-                        Some(PathBuf::from(v))
-                    };
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.mmproj_path = if v == "none" {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
             }
             "--kv-type" | "--kv" | "-ctk" | "-ctv" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.kv_type = KvCacheType::from_str(v).expect("invalid --kv-type");
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.kv_type = KvCacheType::from_str(v)?;
             }
             "--ctx-size" | "-c" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.ctx_size = v.parse().unwrap_or(262_144);
-                    ctx_size_explicit = true;
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.ctx_size = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                ctx_size_explicit = true;
             }
             "--cache-ram" | "--cache-ram-mib" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.cache_ram_mib = v.parse().unwrap_or(32_768);
-                    cache_ram_explicit = true;
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.cache_ram_mib = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                cache_ram_explicit = true;
             }
             "--checkpoint-every" | "--checkpoint-min-step" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.checkpoint_every = v.parse().unwrap_or(4096);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.checkpoint_every = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
             }
             "--slot-save-path" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.slot_save_path = PathBuf::from(v);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.slot_save_path = PathBuf::from(v);
             }
             "--alias" | "-a" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.aliases = v.split(',').map(|s| s.trim().to_string()).collect();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.aliases = v.split(',').map(|s| s.trim().to_string()).collect();
             }
             "--temp" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.sampling.temperature = v.parse().unwrap_or(1.0);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.sampling.temperature = v
+                    .parse()
+                    .map_err(|_| format!("invalid float for '{}': '{}'", flag, v))?;
             }
             "--top-p" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.sampling.top_p = v.parse().unwrap_or(0.95);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.sampling.top_p = v
+                    .parse()
+                    .map_err(|_| format!("invalid float for '{}': '{}'", flag, v))?;
             }
             "--top-k" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cli_top_k = v.parse().ok();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cli_top_k = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?,
+                );
             }
             "--repeat-penalty" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cli_repeat_penalty = v.parse().ok();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cli_repeat_penalty = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid float for '{}': '{}'", flag, v))?,
+                );
             }
             "--seed" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    if let Ok(s) = v.parse::<u64>() {
-                        cfg.seed = s;
-                    }
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.seed = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
             }
             "--no-rejection" => {
                 cfg.sampling.use_rejection_sampling = false;
             }
             "--tree-budget" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.tree_budget = v.parse().unwrap_or(16);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.tree_budget = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
             }
             "--tree-temp" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    tree_temp = v.parse().ok();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                tree_temp = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid float for '{}': '{}'", flag, v))?,
+                );
             }
             "--engine" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    engine_choice = match v.trim().to_ascii_lowercase().as_str() {
-                        "legacy" => EngineChoice::Legacy,
-                        "v2" | "qwen38" => EngineChoice::V2,
-                        "qwen4" | "qwen4moe" => EngineChoice::Qwen4,
-                        "flash-next" | "flash_next" | "qwen4exp" => EngineChoice::FlashNext,
-                        "inkling" | "inkling2" | "inkling2_loop" | "inkling-2" => {
-                            EngineChoice::Inkling
-                        }
-                        _ => EngineChoice::Auto,
-                    };
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                engine_choice = parse_engine_choice(v)?;
             }
             "--mtp" => {
                 cli_mtp_enabled = Some(true);
@@ -219,12 +396,11 @@ fn main() {
                 cli_mtp_enabled = Some(false);
             }
             "--mtp-steps" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    if let Ok(k) = v.parse::<usize>() {
-                        cli_mtp_steps = Some(k.clamp(1, 4));
-                    }
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let k: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                cli_mtp_steps = Some(k.clamp(1, 4));
             }
             "--ple-nvme" => {
                 ple_nvme = true;
@@ -242,23 +418,22 @@ fn main() {
                 print_token_ids = true;
             }
             "--bench-prompt-ids" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    bench_prompt_ids = Some(PathBuf::from(v));
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                bench_prompt_ids = Some(PathBuf::from(v));
             }
             "--no-draft" => {
                 cli_no_draft = true;
             }
             "--draft-len" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("adaptive") {
-                        cli_draft_len = 8;
-                        cli_adaptive_draft = true;
-                    } else if let Ok(n) = v.parse::<usize>() {
-                        cli_draft_len = n.clamp(1, 8);
-                    }
+                let v = next_arg(args, &mut i, flag)?;
+                if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("adaptive") {
+                    cli_draft_len = 8;
+                    cli_adaptive_draft = true;
+                } else {
+                    let n: usize = v.parse().map_err(|_| {
+                        format!("invalid --draft-len '{}' (expected 1..8 or 'auto')", v)
+                    })?;
+                    cli_draft_len = n.clamp(1, 8);
                 }
             }
             "--adaptive-draft" => {
@@ -268,49 +443,43 @@ fn main() {
                 cli_adaptive_draft = false;
             }
             "--ppl" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    ppl_file = Some(PathBuf::from(v));
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                ppl_file = Some(PathBuf::from(v));
             }
             "--ppl-chunks" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    ppl_chunks = v.parse().unwrap_or(0);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                ppl_chunks = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
             }
             "--ppl-ctx" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    ppl_ctx = v.parse().ok();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                ppl_ctx = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?,
+                );
             }
             "--n-predict" | "--max-tokens" | "-n" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    n_predict = v.parse().unwrap_or(128);
-                    n_predict_explicit = true;
-                    srv_cfg.default_n_predict = n_predict;
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                n_predict = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                n_predict_explicit = true;
+                srv_cfg.default_n_predict = n_predict;
             }
             "--reasoning-effort" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.reasoning_effort = ReasoningEffort::from_str(v);
-                    raw_reasoning_effort = Some(v.clone());
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.reasoning_effort = ReasoningEffort::from_str(v);
+                raw_reasoning_effort = Some(v.to_string());
             }
             "--prompt" | "-p" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    prompt = v.clone();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                prompt = v.to_string();
             }
             "--prompt-file" | "-f" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    prompt = fs::read_to_string(v).expect("Failed to read --prompt-file");
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                prompt = fs::read_to_string(v)
+                    .map_err(|e| format!("failed to read --prompt-file '{}': {}", v, e))?;
             }
             "--raw" => {
                 use_chat_template = false;
@@ -325,58 +494,61 @@ fn main() {
                         i += 1;
                         if let Some((h, p)) = next.split_once(':') {
                             srv_cfg.host = h.to_string();
-                            srv_cfg.port = p.parse().unwrap_or(18080);
+                            srv_cfg.port = p.parse().map_err(|_| {
+                                format!("invalid port in --serve address '{}'", next)
+                            })?;
                         }
                     }
                 }
             }
             "--host" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    srv_cfg.host = v.clone();
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                srv_cfg.host = v.to_string();
             }
             "--port" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    srv_cfg.port = v.parse().unwrap_or(18080);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                srv_cfg.port = v
+                    .parse()
+                    .map_err(|_| format!("invalid port for '{}': '{}'", flag, v))?;
             }
             "--max-seqs" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cli_max_seqs = v.parse::<usize>().unwrap_or(8).clamp(1, 8);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                cli_max_seqs = n.clamp(1, 8);
             }
             "--kv-pool-gb" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    if let Ok(gb) = v.parse::<f64>() {
-                        cli_kv_pool_gb = Some(gb.max(1.0));
-                    }
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let gb: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid number for '{}': '{}'", flag, v))?;
+                cli_kv_pool_gb = Some(gb.max(1.0));
             }
             "--ram-checkpoint-gb" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    if let Ok(gb) = v.parse::<f64>() {
-                        cli_ram_checkpoint_gb = Some(gb.max(0.0));
-                    }
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let gb: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid number for '{}': '{}'", flag, v))?;
+                cli_ram_checkpoint_gb = Some(gb.max(0.0));
             }
             "--prefill-chunk" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cli_prefill_chunk = v.parse::<usize>().unwrap_or(512).clamp(64, 2048);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                cli_prefill_chunk = n.clamp(64, 2048);
             }
             "--cache-idle-ttl" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cli_cache_idle_ttl_secs = v.parse::<u64>().unwrap_or(300).max(5);
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                let secs: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid integer for '{}': '{}'", flag, v))?;
+                cli_cache_idle_ttl_secs = secs.max(5);
             }
-            _ => {}
+            other => {
+                return Err(format!("unknown argument '{}'", other));
+            }
         }
         i += 1;
     }
@@ -384,6 +556,104 @@ fn main() {
     if serve_mode && !n_predict_explicit {
         srv_cfg.default_n_predict = 4096;
     }
+
+    if !self_test && !model_explicit && cfg.model_path.as_os_str().is_empty() {
+        return Err("missing required option '--model <path>'".to_string());
+    }
+
+    Ok(CliAction::Run(Box::new(ParsedCli {
+        cfg,
+        srv_cfg,
+        prompt,
+        n_predict,
+        self_test,
+        serve_mode,
+        use_chat_template,
+        tree_temp,
+        cli_top_k,
+        cli_repeat_penalty,
+        bench_prompt_ids,
+        cli_no_draft,
+        draft_model_explicit,
+        cli_draft_len,
+        cli_adaptive_draft,
+        ppl_file,
+        ppl_chunks,
+        ppl_ctx,
+        ctx_size_explicit,
+        cache_ram_explicit,
+        cli_max_seqs,
+        cli_kv_pool_gb,
+        cli_ram_checkpoint_gb,
+        cli_prefill_chunk,
+        cli_cache_idle_ttl_secs,
+        ple_in_ram,
+        ple_nvme,
+        qwen4_slabs,
+        cli_mtp_enabled,
+        cli_mtp_steps,
+        dn_state_is_f16,
+        print_token_ids,
+        raw_reasoning_effort,
+        engine_choice,
+    })))
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let parsed = match parse_cli_args(&args) {
+        Ok(CliAction::Help) => {
+            print_usage();
+            return;
+        }
+        Ok(CliAction::Version) => {
+            print_version();
+            return;
+        }
+        Ok(CliAction::Run(p)) => *p,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            eprintln!("Run 'abyss --help' for usage.");
+            std::process::exit(2);
+        }
+    };
+
+    let ParsedCli {
+        cfg,
+        srv_cfg,
+        prompt,
+        n_predict,
+        self_test,
+        serve_mode,
+        use_chat_template,
+        tree_temp,
+        cli_top_k,
+        cli_repeat_penalty,
+        bench_prompt_ids,
+        cli_no_draft,
+        draft_model_explicit,
+        cli_draft_len,
+        cli_adaptive_draft,
+        ppl_file,
+        ppl_chunks,
+        ppl_ctx,
+        ctx_size_explicit,
+        cache_ram_explicit,
+        cli_max_seqs,
+        cli_kv_pool_gb,
+        cli_ram_checkpoint_gb,
+        cli_prefill_chunk,
+        cli_cache_idle_ttl_secs,
+        ple_in_ram,
+        ple_nvme,
+        qwen4_slabs,
+        cli_mtp_enabled,
+        cli_mtp_steps,
+        dn_state_is_f16,
+        print_token_ids,
+        raw_reasoning_effort,
+        engine_choice,
+    } = parsed;
 
     if self_test {
         run_self_test(cfg);
@@ -1103,4 +1373,103 @@ fn run_self_test(mut cfg: EngineConfig) {
         engine.cfg.sampling.top_p,
         engine.cfg.sampling.use_rejection_sampling,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_cli_help_and_version() {
+        assert!(matches!(parse_cli_args(&argv(&["abyss"])), Ok(CliAction::Help)));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "--help"])),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "-h"])),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "help"])),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "serve", "--help"])),
+            Ok(CliAction::Help)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "--version"])),
+            Ok(CliAction::Version)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "-V"])),
+            Ok(CliAction::Version)
+        ));
+        assert!(matches!(
+            parse_cli_args(&argv(&["abyss", "version"])),
+            Ok(CliAction::Version)
+        ));
+    }
+
+    #[test]
+    fn test_cli_self_test_and_subcommands() {
+        let CliAction::Run(p) = parse_cli_args(&argv(&["abyss", "self-test"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(p.self_test);
+
+        let CliAction::Run(p) = parse_cli_args(&argv(&[
+            "abyss",
+            "serve",
+            "0.0.0.0:9090",
+            "-m",
+            "model.gguf",
+            "--kv-type",
+            "turbo4",
+            "--max-seqs",
+            "4",
+            "--kv-pool-gb",
+            "16",
+            "--engine",
+            "qwen4",
+            "--mtp-steps",
+            "4",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(p.serve_mode);
+        assert_eq!(p.srv_cfg.host, "0.0.0.0");
+        assert_eq!(p.srv_cfg.port, 9090);
+        assert_eq!(p.srv_cfg.default_n_predict, 4096);
+        assert_eq!(p.cfg.model_path, PathBuf::from("model.gguf"));
+        assert_eq!(p.cfg.kv_type, KvCacheType::TurboQuant4);
+        assert_eq!(p.cli_max_seqs, 4);
+        assert_eq!(p.cli_kv_pool_gb, Some(16.0));
+        assert_eq!(p.engine_choice, EngineChoice::Qwen4);
+        assert_eq!(p.cli_mtp_steps, Some(4));
+    }
+
+    #[test]
+    fn test_cli_rejects_unknown_flags_and_missing_values() {
+        let err = parse_cli_args(&argv(&["abyss", "--bogus-flag"])).unwrap_err();
+        assert!(err.contains("unknown argument '--bogus-flag'"));
+
+        let err = parse_cli_args(&argv(&["abyss", "--model"])).unwrap_err();
+        assert!(err.contains("requires a value"));
+
+        let err = parse_cli_args(&argv(&["abyss", "--serve"])).unwrap_err();
+        assert!(err.contains("missing required option '--model"));
+
+        let err = parse_cli_args(&argv(&["abyss", "-m", "a.gguf", "--engine", "nope"])).unwrap_err();
+        assert!(err.contains("unknown --engine"));
+
+        let err = parse_cli_args(&argv(&["abyss", "-m", "a.gguf", "--kv-type", "int2"])).unwrap_err();
+        assert!(err.contains("Unsupported") || !err.is_empty());
+    }
 }

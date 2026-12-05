@@ -1,22 +1,23 @@
 # Reproducing Benchmarks
 
-All three engines ship **zero-dependency Python 3 stdlib** benchmark and certification harnesses under `scripts/`. Every harness supports clean environment overrides (`ABYSS_BIN`, `ABYSS_MODELS_DIR`, `ABYSS_WIKITEXT2`, `HERMES_BIN`, `LLAMA_BENCH_ROCM_BIN`, `LLAMA_BENCH_VULKAN_BIN`) and **zero-GPU dry-run / unit-test gates** so you can validate wiring before touching the GPU.
+All four engines ship **zero-dependency Python 3 stdlib** benchmark and certification harnesses under `scripts/`. Every harness supports clean environment overrides (`ABYSS_BIN`, `ABYSS_MODELS_DIR`, `ABYSS_WIKITEXT2`, `HERMES_BIN`, `LLAMA_BENCH_ROCM_BIN`, `LLAMA_BENCH_VULKAN_BIN`) and **zero-GPU dry-run / unit-test gates** so you can validate wiring before touching the GPU.
 
 ---
 
 ## 0. Common Setup & Zero-GPU Dry Runs
 
 ```bash
-export ABYSS_BIN="$PWD/target/release/abyss"
+export ABYSS_BIN="$(command -v abyss || echo "$PWD/target/release/abyss")"
 export ABYSS_MODELS_DIR="/path/to/models"
 export ABYSS_WIKITEXT2="/path/to/wikitext-2-raw/wiki.test.raw"
 
-# Zero-GPU validation of all three benchmark harnesses
+# Zero-GPU validation of all four benchmark harnesses
 python3 scripts/benchmark_v2/agentic_250k/test_harness.py
 python3 scripts/benchmark_flash_next/run_suite.py --dry-run
 python3 scripts/benchmark_flash_next/run_250k_decode.py --dry-run
 python3 scripts/benchmark_inkling/run_inkling_bench.py --sections all --dry-run
 python3 scripts/benchmark_inkling/run_inkling_agentic.py --dry-run
+python3 scripts/benchmark_qwen4/run_cache_matrix.py --models qwen4_q8 --kv-types f16,q8_0,turbo4 --sections all --dry-run
 ```
 
 ---
@@ -129,18 +130,41 @@ python3 scripts/benchmark_v2/agentic_250k/run_4way_250k.py \
 
 ---
 
+## 4. Qwen4-35B-A3B KV-Matrix Suite (`scripts/benchmark_qwen4/`)
+
+Runs PyTorch BF16 oracle parity (`parity`), native 1-layer MTP `K = 1..4` parity & speedup (`mtp`), sliding-window perplexity (`ppl`), prompt-processing sweeps (`prefill`), and `B = 1, 2, 4, 8` continuous-batching & OpenAI protocol compliance checks (`serve`) across `f16`, `q8_0`, and `turbo4`:
+
+```bash
+python3 scripts/benchmark_qwen4/run_cache_matrix.py \
+  --models qwen4_q8="$ABYSS_MODELS_DIR/qwen4-35b-a3b-q8" \
+  --kv-types f16,q8_0,turbo4 \
+  --sections all \
+  --ppl-file "$ABYSS_WIKITEXT2" \
+  --ppl-ctx 2048 --ppl-chunks 8 \
+  --pp-lengths 512,2048,8192 \
+  --batch-sizes 1,2,4,8 \
+  --n-predict 128
+```
+
+---
+
 ## Direct CLI Perplexity (`abyss --ppl`)
 
 To run exact FP64 second-half sliding-window perplexity directly without Python wrappers (calibrated within `+0.21%` of `llama-perplexity`):
 
 ```bash
-# Qwen3.8-Flash-Next (2048 x 145 legacy parity)
-./target/release/abyss \
+# Qwen3.8-Flash-Next (2048 x 145 parity)
+abyss \
   --model "$ABYSS_MODELS_DIR/qwen3.8-flash-next-native-q4-hq/Qwen3.8-Flash-Next-Abyss-Native-Q4-HQ-00001-of-00004.gguf" \
   --kv-type f16 --ppl "$ABYSS_WIKITEXT2" --ppl-ctx 2048 --ppl-chunks 145
 
-# Inkling-2-Mini (152 x 2048 full WikiText-2 with swa_kv_cap=3072)
-ABYSS_INKLING_PREFILL_CHUNK=2048 ./target/release/abyss \
+# Inkling-2-Mini (152 x 2048 full WikiText-2)
+ABYSS_INKLING_PREFILL_CHUNK=2048 abyss \
   --model "$ABYSS_MODELS_DIR/inkling-2-mini/Inkling-2-Mini-Native-Q5-HQ.gguf" \
   --kv-type q8_0 --ppl "$ABYSS_WIKITEXT2" --ppl-ctx 2048 --ppl-chunks 0
+
+# Qwen4-35B-A3B
+abyss \
+  --model "$ABYSS_MODELS_DIR/qwen4-35b-a3b-q8/Qwen4-35B-A3B-Q8_0-00001-of-00010.gguf" \
+  --kv-type q8_0 --ppl "$ABYSS_WIKITEXT2" --ppl-ctx 2048 --ppl-chunks 8
 ```
