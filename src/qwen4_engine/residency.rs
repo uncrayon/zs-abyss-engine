@@ -476,6 +476,36 @@ impl GpuResidentMultiGguf {
         }
     }
 
+    /// Opens a standalone GGUF (e.g. DFlash2 drafter) and zero-copy registers all matching tensors.
+    pub fn open_and_register<P, F>(path: P, include_tensor: F) -> Result<Self, String>
+    where
+        P: AsRef<Path>,
+        F: Fn(&str) -> bool,
+    {
+        let multi = MultiGgufFile::open(path.as_ref())?;
+        #[cfg(abyss_rocm)]
+        {
+            let guard = Self::register_zero_copy(&multi, &include_tensor, false, false)?;
+            Ok(Self { guard, multi })
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            let _ = include_tensor;
+            let guard = GpuResidencyGuard {
+                registered_chunks: Vec::new(),
+                spans: vec![Vec::new(); multi.shards.len()],
+                device_slabs: Vec::new(),
+                tensor_dev_ptrs: HashMap::new(),
+                is_device_local: false,
+                read_only_used: false,
+                total_registered_bytes: 0,
+                gpu_token_embd: false,
+                gpu_ple: false,
+            };
+            Ok(Self { guard, multi })
+        }
+    }
+
     /// Host-only opener for CPU unit tests (zero HIP calls).
     pub fn open_host_only(path: &Path) -> Result<Self, String> {
         let multi = MultiGgufFile::open(path)?;
@@ -721,6 +751,33 @@ impl GpuResidentMultiGguf {
             .get_tensor(name)
             .ok_or_else(|| format!("Missing required Qwen4 tensor '{}'", name))?;
         self.resolve_gpu_tensor_loc(name, loc)
+    }
+
+    /// Resolves a GPU-resident tensor pointer with strict dimension & optional dtype validation.
+    pub fn resolve_tensor(
+        &self,
+        name: &str,
+        expected_dims: &[usize],
+        expected_dtype: Option<GgmlType>,
+    ) -> Result<GpuTensor, String> {
+        let t = self.resolve_gpu_tensor(name)?;
+        if t.dims_slice() != expected_dims {
+            return Err(format!(
+                "Tensor '{}' dims {:?} != expected {:?}",
+                name,
+                t.dims_slice(),
+                expected_dims
+            ));
+        }
+        if let Some(dt) = expected_dtype {
+            if t.dtype != dt {
+                return Err(format!(
+                    "Tensor '{}' expected dtype {:?}, got {:?}",
+                    name, dt, t.dtype
+                ));
+            }
+        }
+        Ok(t)
     }
 
     /// Resolves the first matching tensor name from `candidates` (supports naming aliases).

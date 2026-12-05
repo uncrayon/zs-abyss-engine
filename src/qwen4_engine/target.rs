@@ -1808,6 +1808,7 @@ struct DecodeGraphKey {
     fixed_n_splits: i32,
     gpu_ple: bool,
     dn_buf_idx: usize,
+    capture_draft: bool,
 }
 
 #[cfg(abyss_rocm)]
@@ -1819,6 +1820,7 @@ struct VerifyGraphKey {
     fixed_n_splits: i32,
     gpu_ple: bool,
     dn_buf_idx: usize,
+    capture_draft: bool,
 }
 
 #[cfg(abyss_rocm)]
@@ -2048,6 +2050,12 @@ pub struct Qwen4TargetExecutor {
     d_argmax_vals: DeviceBuf<f32>,
     d_lm_ws: DeviceBuf<u8>,
     logits_cap_m: usize,
+
+    // DFlash2 POST-layer 4-stream HC mean feature capture (`[prefill_cap, 5 * 2048]` FP32)
+    d_draft_feats: Option<DeviceBuf<f32>>,
+    draft_capture_layers: [i32; QWEN4M_DFLASH_TARGET_TAPS],
+    draft_capture_count: usize,
+    draft_capture_enabled: bool,
 }
 
 #[cfg(abyss_rocm)]
@@ -2605,7 +2613,119 @@ impl Qwen4TargetExecutor {
             d_argmax_vals,
             d_lm_ws,
             logits_cap_m,
+            d_draft_feats: None,
+            draft_capture_layers: [-1; QWEN4M_DFLASH_TARGET_TAPS],
+            draft_capture_count: 0,
+            draft_capture_enabled: false,
         })
+    }
+
+    /// Enables GPU feature capture (`[prefill_cap, n_taps * 2048]` FP32, 4-stream HC mean)
+    /// for the specified 0-based POST-layer indices (e.g. `[19, 23, 27, 31, 35]`).
+    pub fn enable_draft_feature_capture(&mut self, capture_layers: &[usize]) -> Result<(), String> {
+        if capture_layers.is_empty() || capture_layers.len() > QWEN4M_DFLASH_TARGET_TAPS {
+            return Err(format!(
+                "enable_draft_feature_capture: expected 1..={} capture layers, got {}",
+                QWEN4M_DFLASH_TARGET_TAPS,
+                capture_layers.len()
+            ));
+        }
+        let mut slots = [-1i32; QWEN4M_DFLASH_TARGET_TAPS];
+        for (i, &l) in capture_layers.iter().enumerate() {
+            if l >= self.n_layers {
+                return Err(format!(
+                    "enable_draft_feature_capture: layer {} >= n_layers {}",
+                    l, self.n_layers
+                ));
+            }
+            slots[i] = l as i32;
+        }
+        let needed_elems = self.prefill_cap * capture_layers.len() * self.embd;
+        let need_alloc = match self.d_draft_feats {
+            Some(ref b) => b.len() < needed_elems,
+            None => true,
+        };
+        if need_alloc {
+            self.d_draft_feats = Some(DeviceBuf::<f32>::alloc(needed_elems)?);
+        }
+        self.draft_capture_layers = slots;
+        self.draft_capture_count = capture_layers.len();
+        self.draft_capture_enabled = true;
+        self.invalidate_graphs();
+        Ok(())
+    }
+
+    /// Toggles whether subsequent target forward passes populate `d_draft_feats`.
+    #[inline]
+    pub fn set_draft_capture_enabled(&mut self, enabled: bool) {
+        self.draft_capture_enabled = enabled && self.d_draft_feats.is_some();
+    }
+
+    #[inline]
+    pub fn draft_capture_active(&self) -> bool {
+        self.draft_capture_enabled
+            && self.d_draft_feats.is_some()
+            && self.draft_capture_count > 0
+    }
+
+    /// GPU pointer to `[M, n_taps * embd]` captured DFlash2 target features (row 0).
+    #[inline]
+    pub fn captured_features_ptr(&self) -> *const f32 {
+        self.d_draft_feats
+            .as_ref()
+            .map(|b| b.as_ptr())
+            .unwrap_or(std::ptr::null())
+    }
+
+    /// GPU pointer to row `row` of `[M, n_taps * embd]` captured DFlash2 target features.
+    #[inline]
+    pub fn captured_features_offset_ptr(&self, row: usize) -> *const f32 {
+        match self.d_draft_feats {
+            Some(ref b) => unsafe { b.as_ptr().add(row * self.draft_capture_count * self.embd) },
+            None => std::ptr::null(),
+        }
+    }
+
+    #[inline]
+    fn launch_draft_capture_if_needed(
+        &self,
+        completed_layer: usize,
+        m: i32,
+        capture_active: bool,
+        st: Qwen4mStream,
+    ) -> Result<(), String> {
+        if !capture_active {
+            return Ok(());
+        }
+        let Some(ref feats) = self.d_draft_feats else {
+            return Ok(());
+        };
+        let target_l = completed_layer as i32;
+        let mut feat_slot: Option<i32> = None;
+        for idx in 0..self.draft_capture_count {
+            if self.draft_capture_layers[idx] == target_l {
+                feat_slot = Some(idx as i32);
+                break;
+            }
+        }
+        let Some(slot_i32) = feat_slot else {
+            return Ok(());
+        };
+        hip_check(
+            unsafe {
+                qwen4m_dflash_capture_hc_mean(
+                    self.d_res_hc.as_ptr(),
+                    feats.as_ptr() as *mut f32,
+                    m,
+                    self.hc_count as i32,
+                    self.embd as i32,
+                    self.draft_capture_count as i32,
+                    slot_i32,
+                    st,
+                )
+            },
+            "qwen4m_dflash_capture_hc_mean",
+        )
     }
 
     /// Exposes the pre-`output_hc` 4-stream HC hidden state `[M, hc_dim]` on GPU for native MTP!
@@ -3116,6 +3236,7 @@ impl Qwen4TargetExecutor {
         is_prefill: bool,
         update_state: bool,
         save_verify: bool,
+        capture_draft: bool,
         paged_bt_ptr: Option<*const i32>,
         stream: &HipStream,
         mut parity_out: Option<&mut Qwen4ParityCapture>,
@@ -3228,6 +3349,14 @@ impl Qwen4TargetExecutor {
                     )?;
                     pending_combine = false;
                 }
+                if layer.layer_idx > 0 {
+                    self.launch_draft_capture_if_needed(
+                        layer.layer_idx - 1,
+                        m_i32,
+                        capture_draft,
+                        st,
+                    )?;
+                }
                 let norm_save = if save_verify {
                     self.d_ple_norm_verify.as_ptr() as *mut f32
                 } else {
@@ -3297,6 +3426,9 @@ impl Qwen4TargetExecutor {
                 st,
             )?;
             inj_cur = inj_next;
+            if layer.layer_idx > 0 && layer.ple.is_none() {
+                self.launch_draft_capture_if_needed(layer.layer_idx - 1, m_i32, capture_draft, st)?;
+            }
 
             // 2. DeltaNet or QSA Attention -> `d_block_out [M, embd]`
             match &layer.attn {
@@ -4064,6 +4196,9 @@ impl Qwen4TargetExecutor {
                 "qwen4m_hc_combine(ffn_final)",
             )?;
         }
+        if self.n_layers > 0 {
+            self.launch_draft_capture_if_needed(self.n_layers - 1, m_i32, capture_draft, st)?;
+        }
 
         Ok(())
     }
@@ -4165,6 +4300,14 @@ impl Qwen4TargetExecutor {
                     )?;
                     pending_combine = false;
                 }
+                if layer.layer_idx > 0 {
+                    self.launch_draft_capture_if_needed(
+                        layer.layer_idx - 1,
+                        1,
+                        key.capture_draft,
+                        st,
+                    )?;
+                }
                 hip_check(
                     unsafe {
                         qwen4m_ple_forward(
@@ -4228,6 +4371,9 @@ impl Qwen4TargetExecutor {
                 st,
             )?;
             inj_cur = inj_next;
+            if layer.layer_idx > 0 && layer.ple.is_none() {
+                self.launch_draft_capture_if_needed(layer.layer_idx - 1, 1, key.capture_draft, st)?;
+            }
 
             match &layer.attn {
                 Qwen4AttnKind::DeltaNet(dn) => {
@@ -4659,6 +4805,9 @@ impl Qwen4TargetExecutor {
             self.eps,
             st,
         )?;
+        if self.n_layers > 0 {
+            self.launch_draft_capture_if_needed(self.n_layers - 1, 1, key.capture_draft, st)?;
+        }
         let logits_ptr = if key.need_logits {
             self.d_logits.as_ptr() as *mut f32
         } else {
@@ -4783,6 +4932,14 @@ impl Qwen4TargetExecutor {
                     )?;
                     pending_combine = false;
                 }
+                if layer.layer_idx > 0 {
+                    self.launch_draft_capture_if_needed(
+                        layer.layer_idx - 1,
+                        m_i32,
+                        key.capture_draft,
+                        st,
+                    )?;
+                }
                 hip_check(
                     unsafe {
                         qwen4m_ple_forward(
@@ -4846,6 +5003,14 @@ impl Qwen4TargetExecutor {
                 st,
             )?;
             inj_cur = inj_next;
+            if layer.layer_idx > 0 && layer.ple.is_none() {
+                self.launch_draft_capture_if_needed(
+                    layer.layer_idx - 1,
+                    m_i32,
+                    key.capture_draft,
+                    st,
+                )?;
+            }
 
             match &layer.attn {
                 Qwen4AttnKind::DeltaNet(dn) => {
@@ -5307,6 +5472,14 @@ impl Qwen4TargetExecutor {
             self.eps,
             st,
         )?;
+        if self.n_layers > 0 {
+            self.launch_draft_capture_if_needed(
+                self.n_layers - 1,
+                m_i32,
+                key.capture_draft,
+                st,
+            )?;
+        }
         let logits_ptr = if key.need_logits {
             self.d_logits.as_ptr() as *mut f32
         } else {
@@ -5475,6 +5648,7 @@ impl Qwen4TargetExecutor {
             None
         };
 
+        let capture_draft = self.draft_capture_active();
         self.launch_single_seq_layers(
             weights,
             m,
@@ -5483,6 +5657,7 @@ impl Qwen4TargetExecutor {
             m > 1,
             true,
             false,
+            capture_draft,
             bt_ptr,
             stream,
             parity_out.as_deref_mut(),
@@ -5682,6 +5857,7 @@ impl Qwen4TargetExecutor {
             fixed_n_splits,
             gpu_ple: self.gpu_ple,
             dn_buf_idx: self.dn_active_buf,
+            capture_draft: self.draft_capture_active(),
         };
 
         if self.graphs_enabled {
@@ -5852,6 +6028,7 @@ impl Qwen4TargetExecutor {
         self.verify_last_m = m;
 
         // Replayable full-40L Verify HIP Graph on contiguous slot 0 (eliminates ~5 ms CPU launch tax!)
+        let capture_draft = self.draft_capture_active();
         let use_verify_graph = self.graphs_enabled && !self.is_paged_pool && slot == 0 && paged_bt_opt.is_none();
         if use_verify_graph {
             let use_sparse = (base_pos + m) > (self.idx_top_k_blocks * 4 + 3);
@@ -5862,6 +6039,7 @@ impl Qwen4TargetExecutor {
                 fixed_n_splits: 16,
                 gpu_ple: self.gpu_ple,
                 dn_buf_idx: self.dn_active_buf,
+                capture_draft,
             };
             if !self.verify_graphs.contains_key(&key) {
                 stream.sync()?;
@@ -5887,6 +6065,7 @@ impl Qwen4TargetExecutor {
                 false,
                 false, // update_state = false (rollback-safe!)
                 true,  // save_verify = true
+                capture_draft,
                 bt_ptr,
                 stream,
                 None,
@@ -6144,7 +6323,7 @@ impl Qwen4TargetExecutor {
         }
         self.stage_inputs_async(weights, tokens, 0, true, stream)?;
         self.launch_single_seq_layers(
-            weights, m, base_pos, 0, true, true, false, None, stream, None,
+            weights, m, base_pos, 0, true, true, false, false, None, stream, None,
         )?;
         self.n_past = base_pos + m;
 

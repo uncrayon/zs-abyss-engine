@@ -264,6 +264,9 @@ fn main() {
             "--adaptive-draft" => {
                 cli_adaptive_draft = true;
             }
+            "--no-adaptive-draft" => {
+                cli_adaptive_draft = false;
+            }
             "--ppl" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -444,16 +447,22 @@ fn main() {
                 }
             }
         }
-        q4_cfg.dn_state_is_f16 = dn_state_is_f16;
+        q4_cfg.dn_state_is_f16 |= dn_state_is_f16;
         q4_cfg.residency.use_slabs = qwen4_slabs;
         q4_cfg.residency.ple_nvme = ple_nvme;
         q4_cfg.residency.ple_in_ram = ple_in_ram;
         q4_cfg.device_id = cfg.device_id;
+        if draft_model_explicit {
+            q4_cfg.draft_model_path = cfg.draft_model_path.clone();
+        }
+        q4_cfg.draft_len = cli_draft_len;
+        q4_cfg.adaptive_draft = cli_adaptive_draft;
         if let Some(en) = cli_mtp_enabled {
             q4_cfg.mtp_enabled = en;
         }
         if cli_no_draft {
             q4_cfg.mtp_enabled = false;
+            q4_cfg.draft_model_path = None;
         }
         if let Some(k) = cli_mtp_steps {
             q4_cfg.mtp_steps = k;
@@ -470,6 +479,7 @@ fn main() {
                 q4_cfg.ctx_size = eval_ctx;
             }
             q4_cfg.mtp_enabled = false;
+            q4_cfg.draft_model_path = None;
             let mut engine = match Qwen4Engine::load(q4_cfg) {
                 Ok(e) => e,
                 Err(err) => {
@@ -542,7 +552,7 @@ fn main() {
         }
         let bench_opts = BenchRequestOptions {
             prompt_ids_override: prompt_ids,
-            no_draft: cli_no_draft || !engine.cfg.mtp_enabled,
+            no_draft: cli_no_draft || (!engine.dflash2_active() && !engine.cfg.mtp_enabled),
             ..Default::default()
         };
 
@@ -568,28 +578,54 @@ fn main() {
             0.0
         };
         if out.draft_n > 0 {
-            eprintln!(
-                "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} accept={}/{} ({:.1}%, {:.2} tok/step) | draft={:.1}ms target={:.1}ms finish={:.1}ms | mtp_steps={} T={:.2}",
-                engine.cfg.kv_type.as_str(),
-                if engine.hip_graph_enabled() { "on" } else { "off" },
-                out.prompt_tokens,
-                out.cached_tokens,
-                out.prefill_ms,
-                pp_tps,
-                out.tokens.len(),
-                out.decode_ms,
-                out.tok_per_sec,
-                out.steps,
-                out.draft_n_accepted,
-                out.draft_n,
-                out.acceptance_rate * 100.0,
-                tok_per_step,
-                out.draft_ms,
-                out.target_ms,
-                out.finish_ms,
-                engine.cfg.mtp_steps,
-                engine.cfg.sampling.temperature,
-            );
+            if engine.dflash2_active() {
+                eprintln!(
+                    "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} accept={}/{} ({:.1}%, {:.2} tok/step) | draft={:.1}ms target={:.1}ms finish={:.1}ms | drafter=dflash2 draft_len={}{} T={:.2}",
+                    engine.cfg.kv_type.as_str(),
+                    if engine.hip_graph_enabled() { "on" } else { "off" },
+                    out.prompt_tokens,
+                    out.cached_tokens,
+                    out.prefill_ms,
+                    pp_tps,
+                    out.tokens.len(),
+                    out.decode_ms,
+                    out.tok_per_sec,
+                    out.steps,
+                    out.draft_n_accepted,
+                    out.draft_n,
+                    out.acceptance_rate * 100.0,
+                    tok_per_step,
+                    out.draft_ms,
+                    out.target_ms,
+                    out.finish_ms,
+                    engine.cfg.draft_len,
+                    if engine.cfg.adaptive_draft { "(adaptive)" } else { "" },
+                    engine.cfg.sampling.temperature,
+                );
+            } else {
+                eprintln!(
+                    "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} accept={}/{} ({:.1}%, {:.2} tok/step) | draft={:.1}ms target={:.1}ms finish={:.1}ms | mtp_steps={} T={:.2}",
+                    engine.cfg.kv_type.as_str(),
+                    if engine.hip_graph_enabled() { "on" } else { "off" },
+                    out.prompt_tokens,
+                    out.cached_tokens,
+                    out.prefill_ms,
+                    pp_tps,
+                    out.tokens.len(),
+                    out.decode_ms,
+                    out.tok_per_sec,
+                    out.steps,
+                    out.draft_n_accepted,
+                    out.draft_n,
+                    out.acceptance_rate * 100.0,
+                    tok_per_step,
+                    out.draft_ms,
+                    out.target_ms,
+                    out.finish_ms,
+                    engine.cfg.mtp_steps,
+                    engine.cfg.sampling.temperature,
+                );
+            }
         } else {
             eprintln!(
                 "[abyss-qwen4] kv={} graph={} | prompt={} tok (cached={}, {:.1} ms, {:.2} tok/s) | gen={} tok ({:.1} ms, {:.2} tok/s) | steps={} target={:.1}ms | T={:.2}",

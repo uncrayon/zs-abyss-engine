@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+pub mod drafter;
 pub mod ffi;
 pub mod mtp;
 pub mod residency;
@@ -24,6 +25,12 @@ use crate::paged_kv::KV_PAGE_SIZE;
 use crate::quant::KvCacheType;
 #[cfg(abyss_rocm)]
 use crate::qwen4_chat::encode_qwen4_single_turn_prompt;
+#[cfg(abyss_rocm)]
+use crate::qwen4_engine::drafter::{
+    Qwen4DFlash2Executor, Qwen4DFlash2LinearChain, DEFAULT_ADAPTIVE_MIN_LEN,
+    DEFAULT_ADAPTIVE_MIN_PROB, DEFAULT_QWEN4_DFLASH_SLOTS, DRAFT_SWA_WINDOW,
+};
+use crate::qwen4_engine::drafter::Qwen4DFlash2Weights;
 use crate::qwen4_engine::ffi::rocm_device_available;
 #[cfg(abyss_rocm)]
 use crate::qwen4_engine::ffi::HipStream;
@@ -36,7 +43,8 @@ use crate::qwen4_engine::residency::{
 use crate::qwen4_engine::target::Qwen4SlotCheckpoint;
 #[cfg(abyss_rocm)]
 use crate::qwen4_engine::target::{
-    Qwen4ParityCapture, Qwen4TargetExecutor, MAX_BATCH_SEQS, QWEN4_SAMPLE_TOP256_ROW_WORDS,
+    Qwen4ParityCapture, Qwen4TargetExecutor, MAX_BATCH_SEQS, MAX_VERIFY_M,
+    QWEN4_SAMPLE_TOP256_ROW_WORDS,
 };
 use crate::qwen38_engine::StopReason;
 #[cfg(abyss_rocm)]
@@ -616,6 +624,9 @@ pub fn deserialize_slot_checkpoint(data: &[u8]) -> Result<Qwen4SlotCheckpoint, S
 #[derive(Debug, Clone)]
 pub struct Qwen4EngineConfig {
     pub model_path: PathBuf,
+    pub draft_model_path: Option<PathBuf>,
+    pub draft_len: usize,
+    pub adaptive_draft: bool,
     pub ctx_size: usize,
     pub kv_type: KvCacheType,
     pub sampling: SamplingParams,
@@ -651,6 +662,9 @@ impl Qwen4EngineConfig {
 
         Self {
             model_path,
+            draft_model_path: None,
+            draft_len: 8,
+            adaptive_draft: false,
             ctx_size: 32_768,
             kv_type: KvCacheType::F16,
             sampling: SamplingParams::default(),
@@ -710,12 +724,15 @@ pub struct Qwen4Engine {
     pub spec: Qwen4Spec,
     pub tokenizer: Arc<QwenTokenizer>,
     pub weights: Qwen4Weights,
+    pub dflash_weights: Option<Qwen4DFlash2Weights>,
     pub residency_summary: Qwen4ResidencySummary,
 
     #[cfg(abyss_rocm)]
     stream: HipStream,
     #[cfg(abyss_rocm)]
     target: Qwen4TargetExecutor,
+    #[cfg(abyss_rocm)]
+    dflash: Option<Qwen4DFlash2Executor>,
     #[cfg(abyss_rocm)]
     mtp: Option<Qwen4MtpExecutor>,
 
@@ -753,6 +770,7 @@ impl Qwen4Engine {
                 cfg.ctx_size = spec.ctx.min(262_144);
             }
             cfg.mtp_steps = cfg.mtp_steps.clamp(1, MAX_MTP_STEPS);
+            cfg.draft_len = cfg.draft_len.clamp(1, MAX_VERIFY_M);
 
             let weights = Qwen4Weights::load(&cfg.model_path, spec.clone(), cfg.residency)?;
             let residency_summary = weights.residency_summary();
@@ -772,7 +790,7 @@ impl Qwen4Engine {
                 None
             };
 
-            let target = Qwen4TargetExecutor::new(
+            let mut target = Qwen4TargetExecutor::new(
                 &weights,
                 cfg.ctx_size,
                 cfg.kv_type,
@@ -781,7 +799,23 @@ impl Qwen4Engine {
                 &stream,
             )?;
 
-            let mtp = if weights.mtp.is_some() {
+            // When -md / --draft-model is provided, load RadixArk Qwen4-35B-A3B-Dflash2 and
+            // supersede native 1-layer MTP. Without -md, native MTP stays default 100% unchanged!
+            let (dflash_weights, dflash) = if let Some(ref draft_path) = cfg.draft_model_path {
+                let dw = Qwen4DFlash2Weights::load(draft_path, &spec)?;
+                target.enable_draft_feature_capture(&dw.spec.target_layers)?;
+                let de = Qwen4DFlash2Executor::new_with_slots(
+                    &weights,
+                    &dw,
+                    DEFAULT_QWEN4_DFLASH_SLOTS,
+                    &stream,
+                )?;
+                (Some(dw), Some(de))
+            } else {
+                (None, None)
+            };
+
+            let mtp = if dflash.is_none() && weights.mtp.is_some() {
                 Some(Qwen4MtpExecutor::new(&weights, cfg.ctx_size, cfg.kv_type, &stream)?)
             } else {
                 None
@@ -789,8 +823,34 @@ impl Qwen4Engine {
 
             let load_s = t_load_start.elapsed().as_secs_f64();
             let gpu_weights_mib = residency_summary.total_gpu_bytes / (1024 * 1024);
+            let drafter_desc = if let (Some(ref dw), Some(ref de)) = (&dflash_weights, &dflash) {
+                format!(
+                    "dflash2({}, {} MiB, {} slots, causal={}, pos_off={}, draft_lm={}, graph={}, len={}{})",
+                    dw.spec.quant_format,
+                    dw.total_bytes() / (1024 * 1024),
+                    de.num_slots(),
+                    if de.is_causal { 1 } else { 0 },
+                    de.pos_offset,
+                    if de.draft_lm_is_q4() { "q4_0" } else { "full" },
+                    if de.hip_graph_enabled() { "on" } else { "off" },
+                    cfg.draft_len,
+                    if cfg.adaptive_draft { ",auto" } else { "" },
+                )
+            } else if let Some(ref m) = mtp {
+                if cfg.mtp_enabled {
+                    format!(
+                        "native-1L-mtp(K={}, draft_lm={})",
+                        cfg.mtp_steps,
+                        if m.draft_lm_is_q4() { "q4_0" } else { "full" }
+                    )
+                } else {
+                    "mtp-loaded(disabled)".to_string()
+                }
+            } else {
+                "none".to_string()
+            };
             eprintln!(
-                "[qwen4] ready in {:.2}s | gpu_weights={} MiB | {} ({}L: {} DN + {} QSA, vocab={}, kv={}, residency={}, gpu_ple={}, mtp={})",
+                "[qwen4] ready in {:.2}s | gpu_weights={} MiB | {} ({}L: {} DN + {} QSA, vocab={}, kv={}, residency={}, gpu_ple={}, drafter={})",
                 load_s,
                 gpu_weights_mib,
                 cfg.model_path.display(),
@@ -805,19 +865,7 @@ impl Qwen4Engine {
                     format!("zero-copy({} chunks)", residency_summary.registered_chunk_count)
                 },
                 residency_summary.gpu_ple,
-                if let Some(ref m) = mtp {
-                    if cfg.mtp_enabled {
-                        format!(
-                            "native-1L(K={}, draft_lm={})",
-                            cfg.mtp_steps,
-                            if m.draft_lm_is_q4() { "q4_0" } else { "full" }
-                        )
-                    } else {
-                        "loaded(disabled)".to_string()
-                    }
-                } else {
-                    "none".to_string()
-                },
+                drafter_desc,
             );
 
             Ok(Self {
@@ -825,15 +873,32 @@ impl Qwen4Engine {
                 spec,
                 tokenizer,
                 weights,
+                dflash_weights,
                 residency_summary,
                 stream,
                 target,
+                dflash,
                 mtp,
                 mtp_synced_slot: None,
                 active_tokens: Vec::new(),
                 saved_slot_ckpt: None,
             })
         }
+    }
+
+    pub fn has_dflash2(&self) -> bool {
+        #[cfg(abyss_rocm)]
+        {
+            self.dflash.is_some() && self.dflash_weights.is_some()
+        }
+        #[cfg(not(abyss_rocm))]
+        {
+            false
+        }
+    }
+
+    pub fn dflash2_active(&self) -> bool {
+        self.has_dflash2()
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -848,7 +913,7 @@ impl Qwen4Engine {
     }
 
     pub fn mtp_active(&self) -> bool {
-        self.cfg.mtp_enabled && self.has_mtp()
+        !self.dflash2_active() && self.cfg.mtp_enabled && self.has_mtp()
     }
 
     pub fn target_max_slots(&self) -> usize {
@@ -888,6 +953,9 @@ impl Qwen4Engine {
         #[cfg(abyss_rocm)]
         {
             self.target.set_kv_type(kv, &self.stream)?;
+            if let Some(ref mut dflash) = self.dflash {
+                dflash.reset(&self.stream)?;
+            }
             if let Some(ref mut mtp) = self.mtp {
                 mtp.set_kv_type(kv, &self.stream)?;
             }
@@ -908,6 +976,9 @@ impl Qwen4Engine {
         #[cfg(abyss_rocm)]
         {
             self.target.reset(&self.stream)?;
+            if let Some(ref mut dflash) = self.dflash {
+                dflash.reset(&self.stream)?;
+            }
             if let Some(ref mut mtp) = self.mtp {
                 mtp.reset(&self.stream)?;
             }
@@ -986,20 +1057,28 @@ impl Qwen4Engine {
             ..Default::default()
         });
 
-        let use_mtp = self.cfg.mtp_enabled && !opts.no_draft && self.mtp.is_some();
+        let use_dflash2 =
+            !opts.no_draft && self.dflash.is_some() && self.dflash_weights.is_some();
+        let use_mtp =
+            !use_dflash2 && self.cfg.mtp_enabled && !opts.no_draft && self.mtp.is_some();
         let feed_mtp_during_prefill =
-            self.mtp.is_some() && (use_mtp || parity_cap.is_some());
+            !use_dflash2 && self.mtp.is_some() && (use_mtp || parity_cap.is_some());
 
-        // Reset target + MTP cleanly for exact determinism
+        // Reset target + DFlash2/MTP cleanly for exact determinism
         self.target.reset(&self.stream)?;
+        self.target.set_draft_capture_enabled(use_dflash2);
+        if let Some(ref mut dflash) = self.dflash {
+            dflash.reset_slot(0, &self.stream)?;
+        }
         if let Some(ref mut mtp) = self.mtp {
             mtp.reset(&self.stream)?;
         }
         self.active_tokens.clear();
 
-        // 1. Chunked Prefill (feeding MTP incrementally per chunk -> zero [P, 8192] peak RAM!)
+        // 1. Chunked Prefill (feeding DFlash2 trailing <= 2048 SWA window OR MTP incrementally!)
         let t_prefill_start = Instant::now();
         let p_len = prompt_ids.len();
+        let swa_cutoff = p_len.saturating_sub(DRAFT_SWA_WINDOW);
         let chunk_cap = self.target.prefill_cap;
         let mut cur = 0usize;
         let mut first_argmax = 0u32;
@@ -1009,6 +1088,11 @@ impl Qwen4Engine {
             let end = (cur + chunk_cap).min(p_len);
             let is_last = end == p_len;
             let chunk_toks = &prompt_ids[cur..end];
+
+            if use_dflash2 {
+                // Skip capturing features for early chunks completely outside trailing 2048 SWA!
+                self.target.set_draft_capture_enabled(end > swa_cutoff);
+            }
 
             let out = self.target.forward_prefill_chunk(
                 &self.weights,
@@ -1022,7 +1106,28 @@ impl Qwen4Engine {
                 if is_last { parity_cap.as_mut() } else { None },
             )?;
 
-            if feed_mtp_during_prefill {
+            if use_dflash2 {
+                let d_weights = self.dflash_weights.as_ref().unwrap();
+                let d_exec = self.dflash.as_mut().unwrap();
+                if end <= swa_cutoff {
+                    d_exec.skip_evicted_prefix_slot(0, end - cur);
+                } else {
+                    let skip_in_chunk = swa_cutoff.saturating_sub(cur);
+                    if skip_in_chunk > 0 {
+                        d_exec.skip_evicted_prefix_slot(0, skip_in_chunk);
+                    }
+                    let inj_len = (end - cur) - skip_in_chunk;
+                    let feat_ptr = self.target.captured_features_offset_ptr(skip_in_chunk);
+                    d_exec.inject_features_gpu_slot(
+                        0,
+                        d_weights,
+                        feat_ptr,
+                        inj_len,
+                        cur + skip_in_chunk,
+                        &self.stream,
+                    )?;
+                }
+            } else if feed_mtp_during_prefill {
                 if let Some(ref mut mtp) = self.mtp {
                     if cur > 0 {
                         // Pair previous chunk's last target_h (stored in d_pending_h) with chunk_toks[0]
@@ -1059,6 +1164,9 @@ impl Qwen4Engine {
                 first_logits = logits_opt;
             }
             cur = end;
+        }
+        if use_dflash2 {
+            self.target.set_draft_capture_enabled(true);
         }
         let prefill_ms = t_prefill_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1138,7 +1246,7 @@ impl Qwen4Engine {
             &mut stop_reason,
         );
 
-        // 2. Decode Loop (Native 1-Layer MTP speculative OR Single Full-40L HIP Graph M=1)
+        // 2. Decode Loop (DFlash2 M<=8, Native 1-Layer MTP, OR Single Full-40L HIP Graph M=1)
         while !done {
             let remaining = req.max_new_tokens.saturating_sub(generated_tokens.len());
             if remaining == 0 {
@@ -1150,7 +1258,136 @@ impl Qwen4Engine {
                 break;
             }
 
-            if use_mtp && remaining >= 2 && headroom >= 2 {
+            if use_dflash2 && remaining >= 2 && headroom >= 2 {
+                let max_chain_len = self
+                    .cfg
+                    .draft_len
+                    .clamp(1, MAX_VERIFY_M)
+                    .min(remaining)
+                    .min(headroom);
+                let adaptive_min_len = if self.cfg.adaptive_draft {
+                    Some(DEFAULT_ADAPTIVE_MIN_LEN.min(max_chain_len))
+                } else {
+                    None
+                };
+
+                // A. Single-replay HIP Graph DFlash2 drafting (M <= 8) + Bellman backward DP walk
+                let t0 = Instant::now();
+                let chain = if max_chain_len == 1 {
+                    Qwen4DFlash2LinearChain::single_anchor(cur_tok)
+                } else {
+                    let d_weights = self.dflash_weights.as_ref().unwrap();
+                    let d_exec = self.dflash.as_mut().unwrap();
+                    d_exec.draft_linear_chain_slot(
+                        0,
+                        cur_tok,
+                        &self.weights,
+                        d_weights,
+                        max_chain_len,
+                        adaptive_min_len,
+                        DEFAULT_ADAPTIVE_MIN_PROB,
+                        &self.stream,
+                    )?
+                };
+                draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                let n_draft = chain.n_drafted();
+
+                // B. Target rollback-safe single-graph linear verify over chain.tokens (M = 1..=8)
+                let t1 = Instant::now();
+                let base_pos = self.target.n_past;
+                let (t_argmax, t_logits_opt) = self.target.forward_verify_linear(
+                    &self.weights,
+                    &chain.tokens,
+                    base_pos,
+                    0,
+                    None,
+                    !is_greedy,
+                    &self.stream,
+                )?;
+                target_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                // C. Exact Verification (bit-exact greedy OR mathematically lossless rejection!)
+                let t2 = Instant::now();
+                let (accepted_drafts, bonus_tok): (Vec<u32>, u32) = if is_greedy {
+                    let mut acc = Vec::with_capacity(n_draft);
+                    let mut bonus = t_argmax[0];
+                    for i in 0..n_draft {
+                        if t_argmax[i] == chain.tokens[i + 1] {
+                            acc.push(chain.tokens[i + 1]);
+                            bonus = t_argmax[i + 1];
+                        } else {
+                            bonus = t_argmax[i];
+                            break;
+                        }
+                    }
+                    (acc, bonus)
+                } else {
+                    let mut logits_mut = t_logits_opt.unwrap();
+                    let vr = verify_speculative_tree_rejection_ext(
+                        &chain.nodes,
+                        &mut logits_mut,
+                        self.spec.vocab,
+                        &ext_sampling,
+                        &recent_tokens,
+                        &mut rng,
+                    );
+                    let acc: Vec<u32> = vr.accepted_drafts.iter().map(|&(t, _)| t).collect();
+                    (acc, vr.bonus_token)
+                };
+
+                let a = accepted_drafts.len();
+                let committed_len = a + 1;
+                draft_n += n_draft;
+                draft_n_accepted += a;
+                steps += 1;
+
+                // D. Exact Target Commit (0.00ms DeltaNet ping-pong on full-accept) + DFlash2 SWA inject
+                self.target.commit_verify_prefix(
+                    committed_len,
+                    &chain.tokens[..committed_len],
+                    0,
+                    &self.stream,
+                )?;
+                {
+                    let d_weights = self.dflash_weights.as_ref().unwrap();
+                    let d_exec = self.dflash.as_mut().unwrap();
+                    d_exec.inject_features_gpu_slot(
+                        0,
+                        d_weights,
+                        self.target.captured_features_ptr(),
+                        committed_len,
+                        base_pos,
+                        &self.stream,
+                    )?;
+                }
+                finish_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                // Emit accepted drafts + bonus token
+                for &dtok in &accepted_drafts {
+                    done = emit_token(
+                        dtok,
+                        &mut generated_tokens,
+                        &mut generated_text,
+                        &mut recent_tokens,
+                        &mut parity_cap,
+                        &mut stop_reason,
+                    );
+                    if done {
+                        break;
+                    }
+                }
+                if !done {
+                    cur_tok = bonus_tok;
+                    done = emit_token(
+                        cur_tok,
+                        &mut generated_tokens,
+                        &mut generated_text,
+                        &mut recent_tokens,
+                        &mut parity_cap,
+                        &mut stop_reason,
+                    );
+                }
+            } else if use_mtp && remaining >= 2 && headroom >= 2 {
                 let k_steps = self
                     .cfg
                     .mtp_steps
@@ -1429,6 +1666,7 @@ impl Qwen4Engine {
             let mut windows = 0usize;
             let mut pos = 0usize;
             let chunk_cap = self.target.prefill_cap;
+            self.target.set_draft_capture_enabled(false);
 
             while pos < tokens.len() - 1 {
                 if max_chunks > 0 && windows >= max_chunks {
@@ -1646,7 +1884,12 @@ impl ServerEngine for Qwen4Engine {
                 target_ms: out.target_ms,
                 finish_ms: out.finish_ms,
                 target_n_past: self.target.n_past,
-                draft_inject_pos: self.mtp.as_ref().map(|m| m.n_past as i32).unwrap_or(-1),
+                draft_inject_pos: self
+                    .dflash
+                    .as_ref()
+                    .map(|d| d.inject_pos)
+                    .or_else(|| self.mtp.as_ref().map(|m| m.n_past as i32))
+                    .unwrap_or(-1),
                 stop_reason,
             })
         }
@@ -1680,7 +1923,21 @@ impl ContinuousBatchBackend for Qwen4Engine {
             reasoning_effort: self.cfg.reasoning_effort,
             is_inkling_chat: false,
             inkling_reasoning_effort: crate::inkling_engine::InklingReasoningEffort::High,
-            supports_dflash2: self.mtp_active(),
+            supports_dflash2: self.dflash2_active() || self.mtp_active(),
+        }
+    }
+
+    fn drafter_num_slots(&self) -> usize {
+        #[cfg(abyss_rocm)]
+        {
+            if self.dflash2_active() {
+                return self.dflash.as_ref().map(|d| d.num_slots()).unwrap_or(0);
+            }
+        }
+        if self.mtp_active() {
+            1
+        } else {
+            0
         }
     }
 
@@ -1769,7 +2026,23 @@ impl ContinuousBatchBackend for Qwen4Engine {
     }
 
     fn invalidate_drafter(&mut self) {
+        #[cfg(abyss_rocm)]
+        if let Some(ref mut dflash) = self.dflash {
+            let _ = dflash.reset(&self.stream);
+        }
         self.mtp_synced_slot = None;
+    }
+
+    fn invalidate_drafter_slot(&mut self, draft_slot: usize) {
+        #[cfg(abyss_rocm)]
+        if let Some(ref mut dflash) = self.dflash {
+            if draft_slot < dflash.num_slots() {
+                let _ = dflash.reset_slot(draft_slot, &self.stream);
+            }
+        }
+        if draft_slot == 0 {
+            self.mtp_synced_slot = None;
+        }
     }
 
     fn prefill_chunk_paged(
@@ -1782,6 +2055,27 @@ impl ContinuousBatchBackend for Qwen4Engine {
         fast_gpu_greedy: bool,
         capture_draft_features: bool,
     ) -> Result<Option<PrefillOutput>, String> {
+        self.prefill_chunk_paged_with_draft_slot(
+            slot_id,
+            tokens,
+            start_pos,
+            block_table,
+            want_logits,
+            fast_gpu_greedy,
+            if capture_draft_features { Some(0) } else { None },
+        )
+    }
+
+    fn prefill_chunk_paged_with_draft_slot(
+        &mut self,
+        slot_id: usize,
+        tokens: &[u32],
+        start_pos: usize,
+        block_table: &[u32],
+        want_logits: bool,
+        fast_gpu_greedy: bool,
+        draft_slot: Option<usize>,
+    ) -> Result<Option<PrefillOutput>, String> {
         #[cfg(not(abyss_rocm))]
         {
             let _ = (
@@ -1791,69 +2085,104 @@ impl ContinuousBatchBackend for Qwen4Engine {
                 block_table,
                 want_logits,
                 fast_gpu_greedy,
-                capture_draft_features,
+                draft_slot,
             );
             return Err("ROCm required".to_string());
         }
         #[cfg(abyss_rocm)]
         {
-            let m = tokens.len();
-            if m == 0 {
+            if tokens.is_empty() {
                 return Ok(None);
             }
-            let need_full_logits = want_logits && !fast_gpu_greedy;
+            let active_dflash_slot = if self.dflash2_active() {
+                draft_slot.filter(|&ds| {
+                    self.dflash
+                        .as_ref()
+                        .map(|d| ds < d.num_slots())
+                        .unwrap_or(false)
+                })
+            } else {
+                None
+            };
+            let max_sub = self.target.prefill_cap;
+            let mut off = 0usize;
+            let mut final_out = None;
 
-            let out = self.target.forward_prefill_chunk(
-                &self.weights,
-                tokens,
-                start_pos,
-                slot_id,
-                Some(block_table),
-                want_logits,
-                need_full_logits,
-                &self.stream,
-                None,
-            )?;
+            while off < tokens.len() {
+                let sub_len = (tokens.len() - off).min(max_sub);
+                let is_last = off + sub_len == tokens.len();
+                let sub_pos = start_pos + off;
+                let sub_toks = &tokens[off..off + sub_len];
+                let need_full_logits = want_logits && is_last && !fast_gpu_greedy;
 
-            if capture_draft_features && self.mtp_active() {
-                if let Some(ref mut mtp) = self.mtp {
-                    let d_hc = self.target.d_res_hc_ptr();
-                    if start_pos == 0 {
-                        mtp.reset(&self.stream)?;
-                        if m > 1 {
-                            mtp.feed_prefill_chunk(
-                                &self.weights,
-                                d_hc,
-                                &tokens[1..m],
-                                &self.stream,
-                            )?;
+                self.target.set_draft_capture_enabled(active_dflash_slot.is_some());
+                let out = self.target.forward_prefill_chunk(
+                    &self.weights,
+                    sub_toks,
+                    sub_pos,
+                    slot_id,
+                    Some(block_table),
+                    want_logits && is_last,
+                    need_full_logits,
+                    &self.stream,
+                    None,
+                )?;
+
+                if let Some(dslot) = active_dflash_slot {
+                    let d_weights = self.dflash_weights.as_ref().unwrap();
+                    let d_exec = self.dflash.as_mut().unwrap();
+                    d_exec.inject_features_gpu_slot(
+                        dslot,
+                        d_weights,
+                        self.target.captured_features_ptr(),
+                        sub_len,
+                        sub_pos,
+                        &self.stream,
+                    )?;
+                } else if draft_slot == Some(0) && self.mtp_active() {
+                    if let Some(ref mut mtp) = self.mtp {
+                        let d_hc = self.target.d_res_hc_ptr();
+                        if sub_pos == 0 {
+                            mtp.reset(&self.stream)?;
+                            if sub_len > 1 {
+                                mtp.feed_prefill_chunk(
+                                    &self.weights,
+                                    d_hc,
+                                    &sub_toks[1..sub_len],
+                                    &self.stream,
+                                )?;
+                            }
+                            mtp.save_pending_h_from(d_hc, sub_len - 1, &self.stream)?;
+                            self.mtp_synced_slot = Some(slot_id);
+                        } else if self.mtp_synced_slot == Some(slot_id)
+                            && mtp.n_past + 1 == sub_pos
+                        {
+                            mtp.feed_pending_single_token(&self.weights, sub_toks[0], &self.stream)?;
+                            if sub_len > 1 {
+                                mtp.feed_prefill_chunk(
+                                    &self.weights,
+                                    d_hc,
+                                    &sub_toks[1..sub_len],
+                                    &self.stream,
+                                )?;
+                            }
+                            mtp.save_pending_h_from(d_hc, sub_len - 1, &self.stream)?;
+                        } else {
+                            self.mtp_synced_slot = None;
                         }
-                        mtp.save_pending_h_from(d_hc, m - 1, &self.stream)?;
-                        self.mtp_synced_slot = Some(slot_id);
-                    } else if self.mtp_synced_slot == Some(slot_id)
-                        && mtp.n_past + 1 == start_pos
-                    {
-                        mtp.feed_pending_single_token(&self.weights, tokens[0], &self.stream)?;
-                        if m > 1 {
-                            mtp.feed_prefill_chunk(
-                                &self.weights,
-                                d_hc,
-                                &tokens[1..m],
-                                &self.stream,
-                            )?;
-                        }
-                        mtp.save_pending_h_from(d_hc, m - 1, &self.stream)?;
-                    } else {
-                        self.mtp_synced_slot = None;
                     }
                 }
-            }
 
-            match out {
-                None => Ok(None),
-                Some((_, Some(logits))) => Ok(Some(PrefillOutput::FullLogits(logits))),
-                Some((argmax, None)) => Ok(Some(PrefillOutput::GreedyToken(argmax))),
+                if is_last {
+                    final_out = match out {
+                        None => None,
+                        Some((_, Some(logits))) => Some(PrefillOutput::FullLogits(logits)),
+                        Some((argmax, None)) => Some(PrefillOutput::GreedyToken(argmax)),
+                    };
+                }
+                off += sub_len;
             }
+            Ok(final_out)
         }
     }
 
@@ -1867,10 +2196,34 @@ impl ContinuousBatchBackend for Qwen4Engine {
         recent_tokens: &[u32],
         rng: &mut PhiloxRng,
     ) -> Result<B1SpecStepResult, String> {
+        self.step_b1_speculative_paged_slot(
+            slot_id,
+            0,
+            anchor_token,
+            anchor_pos,
+            block_table,
+            sampling,
+            recent_tokens,
+            rng,
+        )
+    }
+
+    fn step_b1_speculative_paged_slot(
+        &mut self,
+        slot_id: usize,
+        draft_slot: usize,
+        anchor_token: u32,
+        anchor_pos: usize,
+        block_table: &[u32],
+        sampling: &ExtendedSamplingParams,
+        recent_tokens: &[u32],
+        rng: &mut PhiloxRng,
+    ) -> Result<B1SpecStepResult, String> {
         #[cfg(not(abyss_rocm))]
         {
             let _ = (
                 slot_id,
+                draft_slot,
                 anchor_token,
                 anchor_pos,
                 block_table,
@@ -1882,17 +2235,171 @@ impl ContinuousBatchBackend for Qwen4Engine {
         }
         #[cfg(abyss_rocm)]
         {
-            let mtp_ready = self.mtp_active()
+            let headroom = self.cfg.ctx_size.saturating_sub(anchor_pos);
+            let max_bt_toks = block_table.len() * KV_PAGE_SIZE;
+            let page_headroom = max_bt_toks.saturating_sub(anchor_pos);
+
+            // Path 1: RadixArk Qwen4-35B-A3B DFlash2 (2-slot SWA pool, M <= 8)
+            if self.dflash2_active() {
+                let dflash_ready = self
+                    .dflash
+                    .as_ref()
+                    .map(|de| {
+                        draft_slot < de.num_slots()
+                            && de.inject_pos_slot(draft_slot).max(0) as usize == anchor_pos
+                            && de.valid_len_slot(draft_slot) > 0
+                    })
+                    .unwrap_or(false);
+                if !dflash_ready || headroom < 2 || page_headroom < 2 {
+                    let dec = self.step_b1_decode_paged(
+                        slot_id,
+                        anchor_token,
+                        anchor_pos,
+                        block_table,
+                        sampling,
+                        recent_tokens,
+                        rng,
+                    )?;
+                    return Ok(B1SpecStepResult {
+                        emitted_tokens: vec![dec.token],
+                        target_ms: dec.target_ms,
+                        ..Default::default()
+                    });
+                }
+
+                let round_max_len = self
+                    .cfg
+                    .draft_len
+                    .clamp(1, MAX_VERIFY_M)
+                    .min(headroom)
+                    .min(page_headroom)
+                    .max(1);
+                let adaptive_min_len = if self.cfg.adaptive_draft {
+                    Some(DEFAULT_ADAPTIVE_MIN_LEN.min(round_max_len))
+                } else {
+                    None
+                };
+                let is_greedy = sampling.is_greedy() && !sampling.has_repeat_penalty();
+
+                let t0 = Instant::now();
+                let chain = if round_max_len == 1 {
+                    Qwen4DFlash2LinearChain::single_anchor(anchor_token)
+                } else {
+                    let d_weights = self.dflash_weights.as_ref().unwrap();
+                    let d_exec = self.dflash.as_mut().unwrap();
+                    d_exec.draft_linear_chain_slot(
+                        draft_slot,
+                        anchor_token,
+                        &self.weights,
+                        d_weights,
+                        round_max_len,
+                        adaptive_min_len,
+                        DEFAULT_ADAPTIVE_MIN_PROB,
+                        &self.stream,
+                    )?
+                };
+                let draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let n_draft = chain.n_drafted();
+
+                let t1 = Instant::now();
+                self.target.set_draft_capture_enabled(true);
+                let (t_argmax, t_logits_opt) = self.target.forward_verify_linear(
+                    &self.weights,
+                    &chain.tokens,
+                    anchor_pos,
+                    slot_id,
+                    Some(block_table),
+                    !is_greedy,
+                    &self.stream,
+                )?;
+                let target_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let t2 = Instant::now();
+                let (accepted_drafts, bonus_tok): (Vec<u32>, u32) = if is_greedy {
+                    let mut acc = Vec::with_capacity(n_draft);
+                    let mut bonus = t_argmax[0];
+                    for i in 0..n_draft {
+                        if t_argmax[i] == chain.tokens[i + 1] {
+                            acc.push(chain.tokens[i + 1]);
+                            bonus = t_argmax[i + 1];
+                        } else {
+                            bonus = t_argmax[i];
+                            break;
+                        }
+                    }
+                    (acc, bonus)
+                } else {
+                    let mut logits_mut = t_logits_opt.unwrap();
+                    let vr = verify_speculative_tree_rejection_ext(
+                        &chain.nodes,
+                        &mut logits_mut,
+                        self.spec.vocab,
+                        sampling,
+                        recent_tokens,
+                        rng,
+                    );
+                    let acc: Vec<u32> = vr.accepted_drafts.iter().map(|&(t, _)| t).collect();
+                    (acc, vr.bonus_token)
+                };
+
+                let mut emitted = Vec::with_capacity(accepted_drafts.len() + 1);
+                let mut hit_eog = false;
+                for &tok in &accepted_drafts {
+                    emitted.push(tok);
+                    if self.tokenizer.is_eog(tok) {
+                        hit_eog = true;
+                        break;
+                    }
+                }
+                if !hit_eog {
+                    emitted.push(bonus_tok);
+                }
+                let draft_n_accepted = if hit_eog {
+                    emitted.len()
+                } else {
+                    accepted_drafts.len()
+                };
+                let committed_len = emitted.len();
+
+                self.target.commit_verify_prefix(
+                    committed_len,
+                    &chain.tokens[..committed_len],
+                    slot_id,
+                    &self.stream,
+                )?;
+                {
+                    let d_weights = self.dflash_weights.as_ref().unwrap();
+                    let d_exec = self.dflash.as_mut().unwrap();
+                    d_exec.inject_features_gpu_slot(
+                        draft_slot,
+                        d_weights,
+                        self.target.captured_features_ptr(),
+                        committed_len,
+                        anchor_pos,
+                        &self.stream,
+                    )?;
+                }
+                let finish_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+                return Ok(B1SpecStepResult {
+                    emitted_tokens: emitted,
+                    draft_n: n_draft,
+                    draft_n_accepted,
+                    draft_ms,
+                    target_ms,
+                    finish_ms,
+                });
+            }
+
+            // Path 2: Native 1-Layer MTP fallback (when no -md draft model was loaded)
+            let mtp_ready = draft_slot == 0
+                && self.mtp_active()
                 && self.mtp_synced_slot == Some(slot_id)
                 && self
                     .mtp
                     .as_ref()
                     .map(|m| m.n_past + 1 == anchor_pos)
                     .unwrap_or(false);
-
-            let headroom = self.cfg.ctx_size.saturating_sub(anchor_pos);
-            let max_bt_toks = block_table.len() * KV_PAGE_SIZE;
-            let page_headroom = max_bt_toks.saturating_sub(anchor_pos);
 
             if !mtp_ready || headroom < 2 || page_headroom < 2 {
                 let dec = self.step_b1_decode_paged(

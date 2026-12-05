@@ -67,6 +67,44 @@ pub const QWEN4M_TURBO4_HEAD_BYTES: usize = 136;
 pub const QWEN4M_TURBO4_PARAM_COUNT: usize = 66094;
 pub const QWEN4M_TURBO4_MAX_SPLITS: usize = 32;
 
+// Constants from kernels/qwen4_dflash2.h (RadixArk/Qwen4-35B-A3B-Dflash2)
+pub const QWEN4M_DFLASH_LAYERS: usize = 5;
+pub const QWEN4M_DFLASH_HIDDEN: usize = 2048;
+pub const QWEN4M_DFLASH_INTER: usize = 6144;
+pub const QWEN4M_DFLASH_Q_HEADS: usize = 16;
+pub const QWEN4M_DFLASH_KV_HEADS: usize = 2;
+pub const QWEN4M_DFLASH_GQA_RATIO: usize = 8;
+pub const QWEN4M_DFLASH_HEAD_DIM: usize = 128;
+pub const QWEN4M_DFLASH_Q_DIM: usize = 2048;
+pub const QWEN4M_DFLASH_KV_DIM: usize = 256;
+pub const QWEN4M_DFLASH_BLOCK_SIZE: usize = 8;
+pub const QWEN4M_DFLASH_DRAFT_POS: usize = 7;
+pub const QWEN4M_DFLASH_SWA_WINDOW: usize = 2048;
+pub const QWEN4M_DFLASH_CONV_KERNEL: usize = 2;
+pub const QWEN4M_DFLASH_CONV_GROUP: usize = 16;
+pub const QWEN4M_DFLASH_CONV_GROUPS: usize = 128;
+pub const QWEN4M_DFLASH_CONV_PROJ_DIM: usize = 512;
+pub const QWEN4M_DFLASH_SEL_RANK: usize = 256;
+pub const QWEN4M_DFLASH_SEL_TOPK: usize = 16;
+pub const QWEN4M_DFLASH_TARGET_TAPS: usize = 5;
+pub const QWEN4M_DFLASH_FC_IN_DIM: usize = 10240;
+pub const QWEN4M_DFLASH_VOCAB_SIZE: usize = 248320;
+pub const QWEN4M_DFLASH_MASK_TOKEN_ID: u32 = 248077;
+pub const QWEN4M_DFLASH_ROPE_THETA: f32 = 10_000_000.0;
+pub const QWEN4M_DFLASH_RMS_EPS: f32 = 1e-6;
+pub const QWEN4M_DFLASH_MAX_SPLITS: usize = 32;
+
+/// 16-byte device-side metadata header for single-replay DFlash2 HIP Graph execution.
+/// Matches `qwen4m_dflash_graph_meta_t` in `kernels/qwen4_dflash2.h` verbatim.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen4DFlashGraphMeta {
+    pub base_pos: i32,
+    pub swa_len: i32,
+    pub ring_write_pos: i32,
+    pub anchor_token: u32,
+}
+
 #[cfg(abyss_rocm)]
 extern "C" {
     // ========================================================================
@@ -1708,6 +1746,302 @@ extern "C" {
         d_out_packed: *mut u32,
         b: i32,
         v: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    // ========================================================================
+    // kernels/qwen4_dflash2.h (24 qwen4m_dflash_* symbols)
+    // ========================================================================
+    pub fn qwen4m_dflash_q8_1_group_row_bytes(k: i32) -> usize;
+    pub fn qwen4m_dflash_swa_workspace_bytes(max_m: i32, n_head: i32, head_dim: i32) -> usize;
+    pub fn qwen4m_dflash_lm_head_top16_workspace_bytes(m: i32, v: i32, k: i32) -> usize;
+
+    pub fn qwen4m_dflash_capture_hc_mean(
+        res_hc: *const f32,
+        features: *mut f32,
+        m: i32,
+        hc: i32,
+        hidden_dim: i32,
+        n_capture_layers: i32,
+        feat_slot: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_compact_features(
+        features: *const f32,
+        accepted_nodes: *const i32,
+        inject_features: *mut f32,
+        l: i32,
+        feat_dim: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_fc_norm(
+        w_fc: *const c_void,
+        fc_type: i32,
+        hidden_norm_w: *const f32,
+        features: *const f32,
+        tmp_x_q8_1_opt: *mut c_void,
+        h_ctx_out: *mut f32,
+        h_ctx_q8_1_out_opt: *mut c_void,
+        m: i32,
+        hidden_size: i32,
+        fc_in_dim: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_k_norm_rope_and_store_swa(
+        k_in: *const f32,
+        v_in: *const f32,
+        k_norm_w: *const f32,
+        pos_opt: *const i32,
+        k_ring: *mut c_void,
+        v_ring: *mut c_void,
+        kv_is_f16: i32,
+        m: i32,
+        inject_pos: i32,
+        ring_write_pos: i32,
+        ring_cap: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_embed_noise_block(
+        tok_embd: *const c_void,
+        embd_type: i32,
+        anchor_token: u32,
+        mask_token_id: u32,
+        out: *mut f32,
+        block_size: i32,
+        hidden_size: i32,
+        vocab_size: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_embed_noise_block_graph(
+        tok_embd: *const c_void,
+        embd_type: i32,
+        d_meta: *const Qwen4DFlashGraphMeta,
+        mask_token_id: u32,
+        out: *mut f32,
+        block_size: i32,
+        hidden_size: i32,
+        vocab_size: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_quantize_q8_1(
+        x: *const f32,
+        out_q8_1: *mut c_void,
+        m: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_rmsnorm(
+        x: *const f32,
+        w: *const f32,
+        out_f32_opt: *mut f32,
+        out_q8_1_opt: *mut c_void,
+        m: i32,
+        hidden_size: i32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_conv2(
+        x: *const f32,
+        dynamic: *const f32,
+        base: *const f32,
+        residual_opt: *const f32,
+        out_f32_opt: *mut f32,
+        out_q8_1_opt: *mut c_void,
+        hidden_size: i32,
+        group_size: i32,
+        block_size: i32,
+        n_tokens: i32,
+        side: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_add_inplace(
+        dst: *mut f32,
+        src: *const f32,
+        n_elems: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_gemm(
+        w: *const c_void,
+        weight_type: i32,
+        x_q8_1_opt: *const c_void,
+        x_f32_opt: *const f32,
+        out: *mut f32,
+        m: i32,
+        n: i32,
+        k: i32,
+        add_residual: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_gemm_multi(
+        n_mats: i32,
+        w_ptrs: *const *const c_void,
+        weight_types: *const i32,
+        out_ptrs: *const *mut f32,
+        n_rows: *const i32,
+        x_q8_1_opt: *const c_void,
+        x_f32_opt: *const f32,
+        m: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_ffn_gate_up_swiglu(
+        w_gate: *const c_void,
+        w_up: *const c_void,
+        weight_type: i32,
+        x_q8_1_opt: *const c_void,
+        x_f32_opt: *const f32,
+        out_q8_1_opt: *mut c_void,
+        out_f32_opt: *mut f32,
+        m: i32,
+        n_ff: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_qk_norm_rope_noise(
+        q_in: *const f32,
+        k_in: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        m: i32,
+        base_pos: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_qk_norm_rope_noise_graph(
+        q_in: *const f32,
+        k_in: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        d_meta: *const Qwen4DFlashGraphMeta,
+        m: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_swa_attn(
+        q_rot: *const f32,
+        k_ring: *const c_void,
+        v_ring: *const c_void,
+        k_noise: *const f32,
+        v_noise: *const f32,
+        attn_out: *mut f32,
+        attn_out_q8_opt: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        kv_is_f16: i32,
+        swa_len: i32,
+        ring_write_pos: i32,
+        ring_cap: i32,
+        m: i32,
+        is_causal: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_swa_attn_graph(
+        q_rot: *const f32,
+        k_ring: *const c_void,
+        v_ring: *const c_void,
+        k_noise: *const f32,
+        v_noise: *const f32,
+        attn_out: *mut f32,
+        attn_out_q8_opt: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        kv_is_f16: i32,
+        d_meta: *const Qwen4DFlashGraphMeta,
+        ring_cap: i32,
+        m: i32,
+        fixed_n_splits: i32,
+        is_causal: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_lm_head_top16(
+        w_output: *const c_void,
+        weight_type: i32,
+        x_q8_1_opt: *const c_void,
+        x_f32_opt: *const f32,
+        out_top16_ids: *mut u32,
+        out_top16_vals: *mut f32,
+        workspace: *mut c_void,
+        m: i32,
+        v: i32,
+        k: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_selector_transitions(
+        gate: *const f32,
+        top16_ids: *const u32,
+        top16_vals: *const f32,
+        selector_pred: *const c_void,
+        pred_type: i32,
+        selector_succ: *const c_void,
+        succ_type: i32,
+        anchor_token: u32,
+        transitions_out: *mut f32,
+        n_draft: i32,
+        vocab_size: i32,
+        gate_has_row0: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_selector_transitions_graph(
+        gate: *const f32,
+        top16_ids: *const u32,
+        top16_vals: *const f32,
+        selector_pred: *const c_void,
+        pred_type: i32,
+        selector_succ: *const c_void,
+        succ_type: i32,
+        d_meta: *const Qwen4DFlashGraphMeta,
+        transitions_out: *mut f32,
+        n_draft: i32,
+        vocab_size: i32,
+        gate_has_row0: i32,
+        stream: Qwen4mStream,
+    ) -> i32;
+
+    pub fn qwen4m_dflash_selector_full_graph(
+        h_q8_1_opt: *const c_void,
+        h_f32_opt: *const f32,
+        w_sel_hidden: *const c_void,
+        sel_hidden_type: i32,
+        gate_scratch: *mut f32,
+        top16_ids: *const u32,
+        top16_vals: *const f32,
+        selector_pred: *const c_void,
+        pred_type: i32,
+        selector_succ: *const c_void,
+        succ_type: i32,
+        d_meta: *const Qwen4DFlashGraphMeta,
+        transitions_out: *mut f32,
+        n_draft: i32,
+        hidden_size: i32,
+        vocab_size: i32,
         stream: Qwen4mStream,
     ) -> i32;
 }
