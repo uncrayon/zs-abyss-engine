@@ -27,9 +27,9 @@
 #![allow(dead_code)]
 
 #[cfg(abyss_rocm)]
-use crate::quant::KvCacheType;
-#[cfg(abyss_rocm)]
 use crate::paged_kv::KV_PAGE_SIZE;
+#[cfg(abyss_rocm)]
+use crate::quant::KvCacheType;
 #[cfg(abyss_rocm)]
 use crate::qwen4_engine::ffi::*;
 #[cfg(abyss_rocm)]
@@ -39,6 +39,8 @@ use crate::qwen4_engine::residency::{
 };
 #[cfg(abyss_rocm)]
 use crate::quant::GgmlType;
+#[cfg(abyss_rocm)]
+use crate::scheduler::{PackedPrefillItem, PrefillOutput};
 #[cfg(abyss_rocm)]
 use std::collections::HashMap;
 #[cfg(abyss_rocm)]
@@ -3010,6 +3012,46 @@ impl Qwen4TargetExecutor {
     ) -> Result<(), String> {
         if slot >= self.max_slots {
             return Err(format!("restore_slot: invalid slot {}", slot));
+        }
+        if ckpt.dn_state_is_f16 != self.dn_state_is_f16 {
+            return Err(format!(
+                "restore_slot: DeltaNet state dtype mismatch (ckpt f16={} vs engine f16={})",
+                ckpt.dn_state_is_f16, self.dn_state_is_f16
+            ));
+        }
+        if !ckpt.dn_states.is_empty() && ckpt.dn_states.len() != self.dn_state_slot_stride_bytes {
+            return Err(format!(
+                "restore_slot: dn_states byte len {} != expected {}",
+                ckpt.dn_states.len(),
+                self.dn_state_slot_stride_bytes
+            ));
+        }
+        if !ckpt.dn_conv_hist.is_empty()
+            && ckpt.dn_conv_hist.len() != self.dn_conv_slot_stride_floats
+        {
+            return Err(format!(
+                "restore_slot: dn_conv_hist len {} != expected {}",
+                ckpt.dn_conv_hist.len(),
+                self.dn_conv_slot_stride_floats
+            ));
+        }
+        if !ckpt.ple_conv_hist.is_empty()
+            && ckpt.ple_conv_hist.len() != self.ple_conv_slot_stride_floats
+        {
+            return Err(format!(
+                "restore_slot: ple_conv_hist len {} != expected {}",
+                ckpt.ple_conv_hist.len(),
+                self.ple_conv_slot_stride_floats
+            ));
+        }
+        if !ckpt.qsa_idx_tail.is_empty()
+            && ckpt.qsa_idx_tail.len() != self.qsa_idx_tail_slot_stride_floats
+        {
+            return Err(format!(
+                "restore_slot: qsa_idx_tail len {} != expected {}",
+                ckpt.qsa_idx_tail.len(),
+                self.qsa_idx_tail_slot_stride_floats
+            ));
         }
         if !self.is_paged_pool && slot == 0 {
             self.dn_active_buf = 0;
@@ -6308,6 +6350,1531 @@ impl Qwen4TargetExecutor {
         Ok(())
     }
 
+    /// Commits `accepted_len` (`1..=MAX_VERIFY_M`) verified prefix tokens starting at
+    /// `row_offset` inside the shared verify staging buffers into `slot`'s recurrent states
+    /// (30L DeltaNet conv+state for BOTH FP32 & `--dn-state-f16`, Layer-1 PLE hist+conv,
+    /// and 10L QSA indexer tails across `f16`/`q8_0`/`turbo4`).
+    ///
+    /// Zero new commit kernels needed: pure pointer arithmetic (`+ row_offset * stride`)
+    /// preserving the existing `MAX_VERIFY_M * stride` layer strides!
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_verify_prefix_at(
+        &mut self,
+        accepted_len: usize,
+        row_offset: usize,
+        base_pos: usize,
+        accepted_tokens: &[u32],
+        slot: usize,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        if slot >= self.max_slots {
+            return Err(format!(
+                "commit_verify_prefix_at: invalid slot {} (max {})",
+                slot, self.max_slots
+            ));
+        }
+        if accepted_len == 0 || row_offset + accepted_len > MAX_VERIFY_M {
+            return Err(format!(
+                "commit_verify_prefix_at: range {}..{} out of MAX_VERIFY_M={}",
+                row_offset,
+                row_offset + accepted_len,
+                MAX_VERIFY_M
+            ));
+        }
+        if accepted_tokens.len() < accepted_len {
+            return Err(format!(
+                "commit_verify_prefix_at: accepted_tokens len {} < accepted_len {}",
+                accepted_tokens.len(),
+                accepted_len
+            ));
+        }
+
+        let st = stream.raw();
+        let l_i32 = accepted_len as i32;
+        let state_f16_i32 = if self.dn_state_is_f16 { 1 } else { 0 };
+        let state_layer_elems =
+            self.dn_state_layer_bytes / if self.dn_state_is_f16 { 2 } else { 4 };
+
+        let dn_state_slot = self.active_dn_state_slot_ptr(slot) as *mut c_void;
+        let dn_conv_slot = unsafe {
+            (self.dn_conv_hist.as_ptr() as *mut f32).add(slot * self.dn_conv_slot_stride_floats)
+        };
+        let ple_conv_slot = unsafe {
+            (self.ple_conv_hist.as_ptr() as *mut f32).add(slot * self.ple_conv_slot_stride_floats)
+        };
+        let idx_tail_slot = unsafe {
+            (self.qsa_idx_tail.as_ptr() as *mut f32)
+                .add(slot * self.qsa_idx_tail_slot_stride_floats)
+        };
+
+        if self.n_dn_layers > 0 {
+            let dn_qkv_src =
+                unsafe { self.d_dn_qkv_verify.as_ptr().add(row_offset * self.dn_conv_dim) };
+            let dn_conv_src = unsafe {
+                self.d_dn_conv_out_verify
+                    .as_ptr()
+                    .add(row_offset * self.dn_conv_dim)
+            };
+            let dn_alpha_src =
+                unsafe { self.d_dn_alpha_verify.as_ptr().add(row_offset * self.dn_v_heads) };
+            let dn_beta_src =
+                unsafe { self.d_dn_beta_verify.as_ptr().add(row_offset * self.dn_v_heads) };
+
+            hip_check(
+                unsafe {
+                    qwen4m_deltanet_conv1d_commit_batched(
+                        dn_conv_slot,
+                        dn_qkv_src,
+                        self.n_dn_layers as i32,
+                        self.dn_conv_dim as i32,
+                        3 * self.dn_conv_dim,
+                        MAX_VERIFY_M * self.dn_conv_dim,
+                        l_i32,
+                        st,
+                    )
+                },
+                "qwen4m_deltanet_conv1d_commit_batched(at)",
+            )?;
+            hip_check(
+                unsafe {
+                    qwen4m_deltanet_state_commit_batched(
+                        dn_conv_src,
+                        dn_alpha_src,
+                        dn_beta_src,
+                        self.d_dn_ssm_dt_ptrs.as_ptr() as *const *const f32,
+                        self.d_dn_ssm_a_ptrs.as_ptr() as *const *const f32,
+                        dn_state_slot,
+                        state_f16_i32,
+                        self.n_dn_layers as i32,
+                        MAX_VERIFY_M * self.dn_conv_dim,
+                        MAX_VERIFY_M * self.dn_v_heads,
+                        state_layer_elems,
+                        l_i32,
+                        self.eps,
+                        st,
+                    )
+                },
+                "qwen4m_deltanet_state_commit_batched(at)",
+            )?;
+        }
+
+        if self.has_ple {
+            if self.gpu_ple {
+                let hist_ptr = unsafe { (self.d_ple_hist.as_ptr() as *mut u32).add(slot * 2) };
+                let tok_src = unsafe { self.d_verify_tokens.as_ptr().add(row_offset) };
+                hip_check(
+                    unsafe { qwen4m_ple_hist_commit(hist_ptr, tok_src, l_i32, st) },
+                    "qwen4m_ple_hist_commit(at)",
+                )?;
+            } else {
+                advance_host_ple_hist(
+                    &mut self.ple_prev_tokens_pool[slot],
+                    &accepted_tokens[..accepted_len],
+                );
+            }
+            let ple_norm_src =
+                unsafe { self.d_ple_norm_verify.as_ptr().add(row_offset * self.hc_dim) };
+            hip_check(
+                unsafe {
+                    qwen4m_ple_conv_commit(
+                        ple_conv_slot,
+                        ple_norm_src,
+                        self.hc_dim as i32,
+                        self.ple_conv_hist_len as i32,
+                        l_i32,
+                        st,
+                    )
+                },
+                "qwen4m_ple_conv_commit(at)",
+            )?;
+        }
+
+        for qsa_idx in 0..self.n_qsa_layers {
+            let tail = unsafe { idx_tail_slot.add(qsa_idx * 3 * self.idx_head_dim) };
+            let raw = unsafe {
+                self.d_qsa_idx_raw_verify
+                    .as_ptr()
+                    .add((qsa_idx * MAX_VERIFY_M + row_offset) * self.idx_head_dim)
+            };
+            hip_check(
+                unsafe {
+                    qwen4m_qsa_idx_tail_commit(tail, raw, base_pos as i32, l_i32, st)
+                },
+                "qwen4m_qsa_idx_tail_commit(at)",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Launches all 40 layers in shared `PackedPaged` mode over `segments` (`sum(len) == m_total`):
+    /// - **Shared across `m_total`:** token embed, all 80 HC combine+mix ops, all dense QKV/O/SSM
+    ///   projections, all 40L MoE + shared expert GEMMs, DFlash2 HC-mean feature capture.
+    /// - **Per-segment loop ONLY for stateful ops:** Layer-1 PLE (`d_ple_hist`/`ple_conv_hist`),
+    ///   30L DeltaNet conv1d+core (`dn_conv_hist`/`dn_states`, FP32 or FP16), and 10L QSA
+    ///   prep/indexer/attn (`f16`/`q8_0`/`turbo4` paged!).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_packed_paged_layers(
+        &self,
+        weights: &Qwen4Weights,
+        segments: &[Qwen4PackedSegment],
+        m_total: usize,
+        update_state: bool,
+        save_verify: bool,
+        capture_draft: bool,
+        stream: &HipStream,
+    ) -> Result<(), String> {
+        let st = stream.raw();
+        let m_i32 = m_total as i32;
+        let embd_i32 = self.embd as i32;
+        let hc_i32 = self.hc_count as i32;
+        let hc_lr_i32 = self.hc_low_rank as i32;
+        let state_f16_i32 = if self.dn_state_is_f16 { 1 } else { 0 };
+        let upd_i32 = if update_state { 1 } else { 0 };
+        let moe_sc = self.moe_scratch(m_total);
+
+        // 0. Shared token embedding -> 4-stream HC [m_total, hc_dim]
+        if let Some(tok_w) = weights.token_embd_gpu {
+            hip_check(
+                unsafe {
+                    qwen4m_token_embd_gather(
+                        tok_w.dev_ptr,
+                        tok_w.dtype_id(),
+                        self.d_step_tokens.as_ptr(),
+                        self.d_res_hc.as_ptr() as *mut f32,
+                        std::ptr::null_mut(),
+                        m_i32,
+                        hc_i32,
+                        embd_i32,
+                        self.vocab as i32,
+                        st,
+                    )
+                },
+                "qwen4m_token_embd_gather(packed)",
+            )?;
+        } else {
+            hip_check(
+                unsafe {
+                    qwen4m_hc_init_from_embd(
+                        self.d_embd_in.as_ptr(),
+                        self.d_res_hc.as_ptr() as *mut f32,
+                        m_i32,
+                        hc_i32,
+                        embd_i32,
+                        st,
+                    )
+                },
+                "qwen4m_hc_init_from_embd(packed)",
+            )?;
+        }
+
+        // Per-segment GPU PLE n-gram gather (uses each segment's own `d_ple_hist[slot_id]`)
+        if self.gpu_ple {
+            let ple_w = weights.ple_gpu.unwrap();
+            for seg in segments {
+                let tok_ptr = unsafe { self.d_step_tokens.as_ptr().add(seg.offset) };
+                let hist_ptr =
+                    unsafe { (self.d_ple_hist.as_ptr() as *mut u32).add(seg.slot_id * 2) };
+                let emb_ptr = unsafe {
+                    (self.d_ple_emb.as_ptr() as *mut f32).add(seg.offset * self.ple_total_dim)
+                };
+                hip_check(
+                    unsafe {
+                        qwen4m_ple_ngram_gather(
+                            ple_w.dev_ptr,
+                            ple_w.dtype_id(),
+                            self.d_ple_multipliers.as_ptr(),
+                            self.d_ple_vocab_sizes.as_ptr(),
+                            self.d_ple_offsets.as_ptr(),
+                            tok_ptr,
+                            hist_ptr,
+                            emb_ptr,
+                            seg.len as i32,
+                            self.ple_eos_token_id,
+                            upd_i32,
+                            st,
+                        )
+                    },
+                    "qwen4m_ple_ngram_gather(packed)",
+                )?;
+            }
+        }
+
+        let mut pending_combine = false;
+        let mut inj_cur: usize = 0;
+
+        for layer in &weights.layers {
+            // 0. Layer-1 PLE Gated Injection + Dilated Conv1D (per-segment stateful conv!)
+            if let Some(ple) = &layer.ple {
+                if pending_combine {
+                    hip_check(
+                        unsafe {
+                            qwen4m_hc_combine(
+                                self.d_res_hc.as_ptr() as *mut f32,
+                                self.d_block_out.as_ptr(),
+                                self.d_inject_w[inj_cur].as_ptr(),
+                                m_i32,
+                                hc_i32,
+                                embd_i32,
+                                st,
+                            )
+                        },
+                        "qwen4m_hc_combine(pre_ple_packed)",
+                    )?;
+                    pending_combine = false;
+                }
+                if layer.layer_idx > 0 {
+                    self.launch_draft_capture_if_needed(
+                        layer.layer_idx - 1,
+                        m_i32,
+                        capture_draft,
+                        st,
+                    )?;
+                }
+                for seg in segments {
+                    let res_seg =
+                        unsafe { self.d_res_hc.as_ptr().add(seg.offset * self.hc_dim) };
+                    let ple_emb_seg =
+                        unsafe { self.d_ple_emb.as_ptr().add(seg.offset * self.ple_total_dim) };
+                    let ple_conv_slot = unsafe {
+                        (self.ple_conv_hist.as_ptr() as *mut f32)
+                            .add(seg.slot_id * self.ple_conv_slot_stride_floats)
+                    };
+                    let norm_save = if save_verify {
+                        unsafe {
+                            (self.d_ple_norm_verify.as_ptr() as *mut f32)
+                                .add(seg.offset * self.hc_dim)
+                        }
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    hip_check(
+                        unsafe {
+                            qwen4m_ple_forward(
+                                res_seg,
+                                ple_emb_seg,
+                                ple.ple_key.dev_ptr,
+                                ple.ple_key.dtype_id(),
+                                ple.ple_value.dev_ptr,
+                                ple.ple_value.dtype_id(),
+                                ple.ple_norm_key.as_f32_ptr(),
+                                ple.ple_norm_query.as_f32_ptr(),
+                                ple.ple_norm_conv.as_f32_ptr(),
+                                ple.ple_conv1d.dev_ptr,
+                                ple.ple_conv1d.dtype_id(),
+                                ple_conv_slot,
+                                res_seg as *mut f32,
+                                norm_save,
+                                self.d_ple_ws.as_ptr() as *mut c_void,
+                                seg.len as i32,
+                                hc_i32,
+                                embd_i32,
+                                self.ple_conv_kernel as i32,
+                                self.ple_conv_dilation as i32,
+                                self.eps,
+                                upd_i32,
+                                st,
+                            )
+                        },
+                        "qwen4m_ple_forward(packed)",
+                    )?;
+                }
+            }
+
+            // 1. Shared Attention HC Combine + Mix across ALL `m_total` tokens
+            let attn_q8_target = match &layer.attn {
+                Qwen4AttnKind::DeltaNet(dn) => select_hc_q8_target_for_dense(dn.attn_qkv.dtype),
+                Qwen4AttnKind::Qsa(qsa) => select_hc_q8_target_for_dense(qsa.attn_q.dtype),
+            };
+            let prev_comb = if pending_combine {
+                Some((
+                    self.d_block_out.as_ptr(),
+                    self.d_inject_w[inj_cur].as_ptr(),
+                ))
+            } else {
+                None
+            };
+            let inj_next = inj_cur ^ 1;
+            let (attn_grp, attn_f32) = launch_hc_combine_and_mix(
+                &layer.hc_attn,
+                self.d_res_hc.as_ptr() as *mut f32,
+                prev_comb,
+                self.d_mixed.as_ptr() as *mut f32,
+                attn_q8_target,
+                self.d_x_q8_group.as_ptr() as *mut c_void,
+                self.d_x_q8_fast32.as_ptr() as *mut c_void,
+                self.d_inject_w[inj_next].as_ptr() as *mut f32,
+                self.d_hc_ws.as_ptr() as *mut c_void,
+                m_i32,
+                hc_i32,
+                embd_i32,
+                hc_lr_i32,
+                self.eps,
+                st,
+            )?;
+            inj_cur = inj_next;
+            if layer.layer_idx > 0 && layer.ple.is_none() {
+                self.launch_draft_capture_if_needed(
+                    layer.layer_idx - 1,
+                    m_i32,
+                    capture_draft,
+                    st,
+                )?;
+            }
+
+            // 2. DeltaNet or QSA Attention: shared GEMMs across `m_total`, per-segment stateful core!
+            match &layer.attn {
+                Qwen4AttnKind::DeltaNet(dn) => {
+                    let qkv_dst = if save_verify {
+                        unsafe {
+                            (self.d_dn_qkv_verify.as_ptr() as *mut f32)
+                                .add(dn.deltanet_idx * MAX_VERIFY_M * self.dn_conv_dim)
+                        }
+                    } else {
+                        self.d_dn_qkv.as_ptr() as *mut f32
+                    };
+                    let conv_dst = if save_verify {
+                        unsafe {
+                            (self.d_dn_conv_out_verify.as_ptr() as *mut f32)
+                                .add(dn.deltanet_idx * MAX_VERIFY_M * self.dn_conv_dim)
+                        }
+                    } else {
+                        self.d_dn_conv_out.as_ptr() as *mut f32
+                    };
+                    let alpha_dst = if save_verify {
+                        unsafe {
+                            (self.d_dn_alpha_verify.as_ptr() as *mut f32)
+                                .add(dn.deltanet_idx * MAX_VERIFY_M * self.dn_v_heads)
+                        }
+                    } else {
+                        self.d_dn_alpha.as_ptr() as *mut f32
+                    };
+                    let beta_dst = if save_verify {
+                        unsafe {
+                            (self.d_dn_beta_verify.as_ptr() as *mut f32)
+                                .add(dn.deltanet_idx * MAX_VERIFY_M * self.dn_v_heads)
+                        }
+                    } else {
+                        self.d_dn_beta.as_ptr() as *mut f32
+                    };
+
+                    // Shared in-proj across ALL `m_total` tokens
+                    dispatch_deltanet_in_proj(
+                        dn,
+                        self.d_mixed.as_ptr(),
+                        attn_grp,
+                        attn_f32,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        qkv_dst,
+                        self.d_dn_gate.as_ptr() as *mut f32,
+                        beta_dst,
+                        alpha_dst,
+                        m_i32,
+                        embd_i32,
+                        self.dn_conv_dim as i32,
+                        self.dn_val_dim as i32,
+                        self.dn_v_heads as i32,
+                        st,
+                    )?;
+
+                    // Per-segment DeltaNet conv1d + recurrent core (supports FP32 & --dn-state-f16!)
+                    for seg in segments {
+                        let seg_m = seg.len as i32;
+                        let qkv_seg = unsafe { qkv_dst.add(seg.offset * self.dn_conv_dim) };
+                        let conv_seg = unsafe { conv_dst.add(seg.offset * self.dn_conv_dim) };
+                        let gate_seg = unsafe {
+                            self.d_dn_gate.as_ptr().add(seg.offset * self.dn_val_dim)
+                        };
+                        let alpha_seg = unsafe { alpha_dst.add(seg.offset * self.dn_v_heads) };
+                        let beta_seg = unsafe { beta_dst.add(seg.offset * self.dn_v_heads) };
+                        let core_seg = unsafe {
+                            (self.d_dn_core_out.as_ptr() as *mut f32)
+                                .add(seg.offset * self.dn_val_dim)
+                        };
+                        let conv_hist = unsafe {
+                            (self.dn_conv_hist.as_ptr() as *mut f32).add(
+                                seg.slot_id * self.dn_conv_slot_stride_floats
+                                    + dn.deltanet_idx * 3 * self.dn_conv_dim,
+                            )
+                        };
+                        let dn_state = unsafe {
+                            self.active_dn_state_slot_ptr(seg.slot_id)
+                                .add(dn.deltanet_idx * self.dn_state_layer_bytes)
+                                as *mut c_void
+                        };
+
+                        if seg.len > 1 && update_state {
+                            hip_check(
+                                unsafe {
+                                    qwen4m_deltanet_conv1d_prefill(
+                                        qkv_seg as *const f32,
+                                        dn.ssm_conv1d.as_f32_ptr(),
+                                        conv_hist,
+                                        conv_seg,
+                                        self.dn_conv_dim as i32,
+                                        seg_m,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_deltanet_conv1d_prefill(packed)",
+                            )?;
+                            hip_check(
+                                unsafe {
+                                    qwen4m_deltanet_prefill(
+                                        conv_seg as *const f32,
+                                        gate_seg,
+                                        alpha_seg as *const f32,
+                                        beta_seg as *const f32,
+                                        dn.ssm_dt_bias.as_f32_ptr(),
+                                        dn.ssm_a.as_f32_ptr(),
+                                        dn.ssm_norm.as_f32_ptr(),
+                                        dn_state,
+                                        state_f16_i32,
+                                        core_seg,
+                                        seg_m,
+                                        self.eps,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_deltanet_prefill(packed)",
+                            )?;
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    qwen4m_deltanet_conv1d_decode(
+                                        qkv_seg as *const f32,
+                                        dn.ssm_conv1d.as_f32_ptr(),
+                                        conv_hist,
+                                        conv_seg,
+                                        self.dn_conv_dim as i32,
+                                        seg_m,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_deltanet_conv1d_decode(packed)",
+                            )?;
+                            hip_check(
+                                unsafe {
+                                    qwen4m_deltanet_decode(
+                                        conv_seg as *const f32,
+                                        gate_seg,
+                                        alpha_seg as *const f32,
+                                        beta_seg as *const f32,
+                                        dn.ssm_dt_bias.as_f32_ptr(),
+                                        dn.ssm_a.as_f32_ptr(),
+                                        dn.ssm_norm.as_f32_ptr(),
+                                        dn_state,
+                                        state_f16_i32,
+                                        core_seg,
+                                        seg_m,
+                                        self.eps,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_deltanet_decode(packed)",
+                            )?;
+                        }
+                    }
+
+                    // Shared ssm_out projection across ALL `m_total` tokens
+                    let out_f32_q8 = if !update_state
+                        && m_total <= MAX_VERIFY_M
+                        && wants_fast32_q8_1(dn.ssm_out.dtype)
+                    {
+                        hip_check(
+                            unsafe {
+                                qwen4_quantize_x_q8_1(
+                                    self.d_dn_core_out.as_ptr(),
+                                    self.d_x_q8_fast32.as_ptr() as *mut c_void,
+                                    m_i32,
+                                    self.dn_val_dim as i32,
+                                    st,
+                                )
+                            },
+                            "qwen4_quantize_x_q8_1(ssm_out_packed)",
+                        )?;
+                        Some(self.d_x_q8_fast32.as_ptr() as *const c_void)
+                    } else {
+                        None
+                    };
+                    dispatch_gemm(
+                        &dn.ssm_out,
+                        self.d_dn_core_out.as_ptr(),
+                        None,
+                        out_f32_q8,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        m_i32,
+                        embd_i32,
+                        self.dn_val_dim as i32,
+                        0,
+                        st,
+                        "gemm(ssm_out_packed)",
+                    )?;
+                }
+
+                Qwen4AttnKind::Qsa(qsa) => {
+                    // Shared QKV + Indexer Q/K projections across ALL `m_total` tokens
+                    dispatch_qsa_qkv(
+                        qsa,
+                        self.d_mixed.as_ptr(),
+                        attn_grp,
+                        attn_f32,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        self.d_qsa_q_full.as_ptr() as *mut f32,
+                        self.d_qsa_k.as_ptr() as *mut f32,
+                        self.d_qsa_v.as_ptr() as *mut f32,
+                        m_i32,
+                        embd_i32,
+                        self.qsa_q_full_dim as i32,
+                        self.qsa_kv_dim as i32,
+                        st,
+                    )?;
+                    let idx_k_dst = if save_verify {
+                        unsafe {
+                            (self.d_qsa_idx_raw_verify.as_ptr() as *mut f32)
+                                .add(qsa.qsa_idx * MAX_VERIFY_M * self.idx_head_dim)
+                        }
+                    } else {
+                        self.d_idx_k.as_ptr() as *mut f32
+                    };
+                    dispatch_gemm(
+                        &qsa.indexer_q_proj,
+                        self.d_mixed.as_ptr(),
+                        None,
+                        None,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        self.d_idx_q.as_ptr() as *mut f32,
+                        m_i32,
+                        self.idx_q_dim as i32,
+                        embd_i32,
+                        0,
+                        st,
+                        "gemm(indexer.q_proj_packed)",
+                    )?;
+                    dispatch_gemm(
+                        &qsa.indexer_k_proj,
+                        self.d_mixed.as_ptr(),
+                        None,
+                        None,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        idx_k_dst,
+                        m_i32,
+                        self.idx_head_dim as i32,
+                        embd_i32,
+                        0,
+                        st,
+                        "gemm(indexer.k_proj_packed)",
+                    )?;
+
+                    let k_cache = unsafe {
+                        (self.qsa_k_cache.as_ptr() as *mut u8)
+                            .add(qsa.qsa_idx * self.kv_layer_stride_bytes)
+                            as *mut c_void
+                    };
+                    let v_cache = unsafe {
+                        (self.qsa_v_cache.as_ptr() as *mut u8)
+                            .add(qsa.qsa_idx * self.kv_layer_stride_bytes)
+                            as *mut c_void
+                    };
+                    let idx_cache = unsafe {
+                        (self.qsa_idx_k_cache.as_ptr() as *mut u8)
+                            .add(qsa.qsa_idx * self.idx_layer_stride_bytes)
+                            as *mut c_void
+                    };
+
+                    // Per-segment QSA prep/store + indexer top-k + paged attention (f16, q8_0, turbo4!)
+                    for seg in segments {
+                        let seg_m = seg.len as i32;
+                        let seg_pos = seg.base_pos as i32;
+                        let bt_ptr = unsafe {
+                            self.d_batch_block_tables
+                                .as_ptr()
+                                .add(seg.bt_row * self.max_pages_per_seq)
+                        };
+                        let idx_tail = unsafe {
+                            (self.qsa_idx_tail.as_ptr() as *mut f32).add(
+                                seg.slot_id * self.qsa_idx_tail_slot_stride_floats
+                                    + qsa.qsa_idx * 3 * self.idx_head_dim,
+                            )
+                        };
+
+                        let q_full_seg =
+                            unsafe { self.d_qsa_q_full.as_ptr().add(seg.offset * self.qsa_q_full_dim) };
+                        let k_seg = unsafe { self.d_qsa_k.as_ptr().add(seg.offset * self.qsa_kv_dim) };
+                        let v_seg = unsafe { self.d_qsa_v.as_ptr().add(seg.offset * self.qsa_kv_dim) };
+                        let q_rot_seg = unsafe {
+                            (self.d_qsa_q_rot.as_ptr() as *mut f32).add(seg.offset * self.qsa_q_dim)
+                        };
+                        let gate_seg = unsafe {
+                            (self.d_qsa_gate.as_ptr() as *mut f32).add(seg.offset * self.qsa_q_dim)
+                        };
+                        let attn_out_seg = unsafe {
+                            (self.d_qsa_attn_out.as_ptr() as *mut f32)
+                                .add(seg.offset * self.qsa_q_dim)
+                        };
+                        let idx_q_seg =
+                            unsafe { self.d_idx_q.as_ptr().add(seg.offset * self.idx_q_dim) };
+                        let idx_k_seg =
+                            unsafe { (idx_k_dst as *const f32).add(seg.offset * self.idx_head_dim) };
+                        let idx_q_rot_seg = unsafe {
+                            (self.d_idx_q_rot.as_ptr() as *mut f32).add(seg.offset * self.idx_q_dim)
+                        };
+
+                        if self.kv_type == KvCacheType::TurboQuant4 {
+                            let q_proj_seg = unsafe {
+                                (self.d_qsa_q_proj.as_ptr() as *mut f32)
+                                    .add(seg.offset * self.qsa_q_dim)
+                            };
+                            hip_check(
+                                unsafe {
+                                    qwen4m_turbo4_qsa_prep_and_store_paged(
+                                        q_full_seg,
+                                        k_seg,
+                                        v_seg,
+                                        qsa.attn_q_norm.as_f32_ptr(),
+                                        qsa.attn_k_norm.as_f32_ptr(),
+                                        std::ptr::null(),
+                                        self.d_tq_params.as_ptr(),
+                                        q_rot_seg,
+                                        q_proj_seg,
+                                        gate_seg,
+                                        k_cache,
+                                        v_cache,
+                                        bt_ptr,
+                                        seg_m,
+                                        seg_pos,
+                                        self.eps,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_turbo4_qsa_prep_and_store_paged(packed)",
+                            )?;
+                            hip_check(
+                                unsafe {
+                                    qwen4m_qsa_prep_and_store_paged(
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        bt_ptr,
+                                        idx_q_seg,
+                                        idx_k_seg,
+                                        qsa.indexer_q_norm.as_f32_ptr(),
+                                        qsa.indexer_k_norm.as_f32_ptr(),
+                                        idx_q_rot_seg,
+                                        idx_cache,
+                                        idx_tail,
+                                        QWEN4M_KV_F16,
+                                        self.idx_kv_code,
+                                        seg_m,
+                                        seg_pos,
+                                        self.eps,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_qsa_prep_and_store_paged(packed_idx_only)",
+                            )?;
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    qwen4m_qsa_prep_and_store_paged(
+                                        q_full_seg,
+                                        k_seg,
+                                        v_seg,
+                                        qsa.attn_q_norm.as_f32_ptr(),
+                                        qsa.attn_k_norm.as_f32_ptr(),
+                                        std::ptr::null(),
+                                        q_rot_seg,
+                                        gate_seg,
+                                        k_cache,
+                                        v_cache,
+                                        bt_ptr,
+                                        idx_q_seg,
+                                        idx_k_seg,
+                                        qsa.indexer_q_norm.as_f32_ptr(),
+                                        qsa.indexer_k_norm.as_f32_ptr(),
+                                        idx_q_rot_seg,
+                                        idx_cache,
+                                        idx_tail,
+                                        self.kv_code,
+                                        self.idx_kv_code,
+                                        seg_m,
+                                        seg_pos,
+                                        self.eps,
+                                        upd_i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_qsa_prep_and_store_paged(packed)",
+                            )?;
+                        }
+
+                        let seg_sparse = (seg.base_pos + seg.len) > (self.idx_top_k_blocks * 4 + 3);
+                        let (sel_ptr, nsel_ptr) = if seg_sparse {
+                            hip_check(
+                                unsafe {
+                                    qwen4m_qsa_indexer_topk_paged(
+                                        idx_q_rot_seg as *const f32,
+                                        idx_cache as *const c_void,
+                                        bt_ptr,
+                                        self.d_qsa_sel_blocks.as_ptr() as *mut i32,
+                                        self.d_qsa_n_selected.as_ptr() as *mut i32,
+                                        self.d_qsa_idx_ws.as_ptr() as *mut c_void,
+                                        self.idx_kv_code,
+                                        seg_m,
+                                        seg_pos,
+                                        self.idx_top_k_blocks as i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_qsa_indexer_topk_paged(packed)",
+                            )?;
+                            (
+                                self.d_qsa_sel_blocks.as_ptr(),
+                                self.d_qsa_n_selected.as_ptr(),
+                            )
+                        } else {
+                            (std::ptr::null(), std::ptr::null())
+                        };
+
+                        if self.kv_type == KvCacheType::TurboQuant4 {
+                            let q_proj_seg = unsafe {
+                                self.d_qsa_q_proj.as_ptr().add(seg.offset * self.qsa_q_dim)
+                            };
+                            hip_check(
+                                unsafe {
+                                    qwen4m_turbo4_qsa_sparse_attn_paged(
+                                        q_rot_seg as *const f32,
+                                        q_proj_seg,
+                                        gate_seg as *const f32,
+                                        k_cache as *const c_void,
+                                        v_cache as *const c_void,
+                                        bt_ptr,
+                                        sel_ptr,
+                                        nsel_ptr,
+                                        self.d_tq_params.as_ptr(),
+                                        attn_out_seg,
+                                        self.d_qsa_attn_ws.as_ptr() as *mut c_void,
+                                        self.d_qsa_attn_ws.len(),
+                                        seg_m,
+                                        seg_pos,
+                                        self.idx_top_k_blocks as i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_turbo4_qsa_sparse_attn_paged(packed)",
+                            )?;
+                        } else {
+                            hip_check(
+                                unsafe {
+                                    qwen4m_qsa_sparse_attn_paged(
+                                        q_rot_seg as *const f32,
+                                        gate_seg as *const f32,
+                                        k_cache as *const c_void,
+                                        v_cache as *const c_void,
+                                        bt_ptr,
+                                        sel_ptr,
+                                        nsel_ptr,
+                                        attn_out_seg,
+                                        self.d_qsa_attn_ws.as_ptr() as *mut c_void,
+                                        self.d_qsa_attn_ws.len(),
+                                        self.kv_code,
+                                        seg_m,
+                                        seg_pos,
+                                        self.idx_top_k_blocks as i32,
+                                        st,
+                                    )
+                                },
+                                "qwen4m_qsa_sparse_attn_paged(packed)",
+                            )?;
+                        }
+                    }
+
+                    // Shared attn_output projection across ALL `m_total` tokens
+                    let out_f32_q8 = if !update_state
+                        && m_total <= MAX_VERIFY_M
+                        && wants_fast32_q8_1(qsa.attn_output.dtype)
+                    {
+                        hip_check(
+                            unsafe {
+                                qwen4_quantize_x_q8_1(
+                                    self.d_qsa_attn_out.as_ptr(),
+                                    self.d_x_q8_fast32.as_ptr() as *mut c_void,
+                                    m_i32,
+                                    self.qsa_q_dim as i32,
+                                    st,
+                                )
+                            },
+                            "qwen4_quantize_x_q8_1(attn_output_packed)",
+                        )?;
+                        Some(self.d_x_q8_fast32.as_ptr() as *const c_void)
+                    } else {
+                        None
+                    };
+                    dispatch_gemm(
+                        &qsa.attn_output,
+                        self.d_qsa_attn_out.as_ptr(),
+                        None,
+                        out_f32_q8,
+                        self.d_x_q8_group.as_ptr() as *mut c_void,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        m_i32,
+                        embd_i32,
+                        self.qsa_q_dim as i32,
+                        0,
+                        st,
+                        "gemm(attn_output_packed)",
+                    )?;
+                }
+            }
+
+            // 3+5. Shared Fused Attention HC Combine + FFN HC Mix across ALL `m_total` tokens
+            let ffn_q8_target = if layer.moe.ffn_gate_exps.dtype == GgmlType::Q8_0
+                || layer.moe.ffn_gate_shexp.dtype == GgmlType::Q8_0
+            {
+                HcQ8Target::Group128
+            } else if wants_fast32_q8_1(layer.moe.ffn_gate_exps.dtype) {
+                HcQ8Target::Fast32
+            } else {
+                HcQ8Target::None
+            };
+            let inj_next = inj_cur ^ 1;
+            let (ffn_grp, ffn_f32) = launch_hc_combine_and_mix(
+                &layer.hc_ffn,
+                self.d_res_hc.as_ptr() as *mut f32,
+                Some((
+                    self.d_block_out.as_ptr(),
+                    self.d_inject_w[inj_cur].as_ptr(),
+                )),
+                self.d_mixed.as_ptr() as *mut f32,
+                ffn_q8_target,
+                self.d_x_q8_group.as_ptr() as *mut c_void,
+                self.d_x_q8_fast32.as_ptr() as *mut c_void,
+                self.d_inject_w[inj_next].as_ptr() as *mut f32,
+                self.d_hc_ws.as_ptr() as *mut c_void,
+                m_i32,
+                hc_i32,
+                embd_i32,
+                hc_lr_i32,
+                self.eps,
+                st,
+            )?;
+            inj_cur = inj_next;
+
+            // 6. Shared MoE + Shared Expert across ALL `m_total` tokens!
+            dispatch_moe_block(
+                &layer.moe,
+                self.d_mixed.as_ptr(),
+                ffn_grp,
+                ffn_f32,
+                self.d_block_out.as_ptr() as *mut f32,
+                &moe_sc,
+                m_i32,
+                embd_i32,
+                self.n_experts as i32,
+                self.n_experts_used as i32,
+                self.moe_ff as i32,
+                self.shexp_ff as i32,
+                st,
+            )?;
+            pending_combine = true;
+        }
+
+        // Flush final layer-39 FFN HC combine across all `m_total` tokens
+        if pending_combine {
+            hip_check(
+                unsafe {
+                    qwen4m_hc_combine(
+                        self.d_res_hc.as_ptr() as *mut f32,
+                        self.d_block_out.as_ptr(),
+                        self.d_inject_w[inj_cur].as_ptr(),
+                        m_i32,
+                        hc_i32,
+                        embd_i32,
+                        st,
+                    )
+                },
+                "qwen4m_hc_combine(ffn_final_packed)",
+            )?;
+        }
+        if self.n_layers > 0 {
+            self.launch_draft_capture_if_needed(self.n_layers - 1, m_i32, capture_draft, st)?;
+        }
+        Ok(())
+    }
+
+    /// Rollback-safe `B = 2` batched `DFlash2` linear-chain verification (`L0 + L1 <= MAX_VERIFY_M = 8`
+    /// tokens across 2 independent sequences verified in ONE shared 40-layer MoE/GEMM/HC/LM-head pass!).
+    /// Leaves per-segment DFlash2 features in `self.d_draft_feats [L0 + L1, 5 * 2048]` on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_verify_b2_paged(
+        &mut self,
+        weights: &Qwen4Weights,
+        slot_ids: [usize; 2],
+        tokens: [&[u32]; 2],
+        base_pos: [usize; 2],
+        block_tables: [&[u32]; 2],
+        capture_draft: bool,
+        need_logits: bool,
+        stream: &HipStream,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), String> {
+        let l0 = tokens[0].len();
+        let l1 = tokens[1].len();
+        let m = l0 + l1;
+        if !self.is_paged_pool {
+            return Err("forward_verify_b2_paged requires paged pool mode".to_string());
+        }
+        if l0 == 0 || l1 == 0 || m > MAX_VERIFY_M {
+            return Err(format!(
+                "forward_verify_b2_paged: invalid lengths ({}, {}) sum={} (max {})",
+                l0, l1, m, MAX_VERIFY_M
+            ));
+        }
+        for k in 0..2 {
+            if slot_ids[k] >= self.max_slots {
+                return Err(format!(
+                    "forward_verify_b2_paged: slot_id {} >= max_slots {}",
+                    slot_ids[k], self.max_slots
+                ));
+            }
+            let total_len = base_pos[k] + tokens[k].len();
+            if total_len > self.ctx_size {
+                return Err(format!(
+                    "forward_verify_b2_paged: seq {} end {} exceeds ctx_size {}",
+                    k, total_len, self.ctx_size
+                ));
+            }
+            if block_tables[k].len() > self.max_pages_per_seq
+                || total_len > block_tables[k].len() * KV_PAGE_SIZE
+            {
+                return Err(format!(
+                    "forward_verify_b2_paged: seq {} end {} exceeds block table capacity {} (max_pages {})",
+                    k,
+                    total_len,
+                    block_tables[k].len() * KV_PAGE_SIZE,
+                    self.max_pages_per_seq
+                ));
+            }
+        }
+
+        // Wait for previous H2D event before mutating single-buffered `pinned_batch_block_tables`
+        let prev_hslot = self.h2d_slot ^ 1;
+        if self.h2d_recorded[prev_hslot] {
+            self.ev_h2d[prev_hslot].sync()?;
+        }
+        let hslot = self.h2d_slot;
+        if self.h2d_recorded[hslot] {
+            self.ev_h2d[hslot].sync()?;
+        }
+        let st = stream.raw();
+
+        let mut packed_toks = [0u32; MAX_VERIFY_M];
+        packed_toks[..l0].copy_from_slice(tokens[0]);
+        packed_toks[l0..m].copy_from_slice(tokens[1]);
+        self.pinned_tokens[hslot].as_mut_slice()[..m].copy_from_slice(&packed_toks[..m]);
+
+        for k in 0..2 {
+            let row = &mut self.pinned_batch_block_tables.as_mut_slice()
+                [k * self.max_pages_per_seq..(k + 1) * self.max_pages_per_seq];
+            for (j, &p) in block_tables[k].iter().enumerate() {
+                row[j] = p as i32;
+            }
+        }
+
+        unsafe {
+            hip_check(
+                hipMemcpyAsync(
+                    self.d_batch_block_tables.as_mut_ptr() as *mut c_void,
+                    self.pinned_batch_block_tables.as_slice().as_ptr() as *const c_void,
+                    2 * self.max_pages_per_seq * 4,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    st,
+                ),
+                "h2d(d_batch_block_tables b2_verify)",
+            )?;
+            hip_check(
+                hipMemcpyAsync(
+                    self.d_verify_tokens.as_mut_ptr() as *mut c_void,
+                    self.pinned_tokens[hslot].as_slice().as_ptr() as *const c_void,
+                    m * 4,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    st,
+                ),
+                "h2d(d_verify_tokens b2_verify)",
+            )?;
+        }
+
+        if self.gpu_token_embd || self.gpu_ple {
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_step_tokens.as_mut_ptr() as *mut c_void,
+                        self.pinned_tokens[hslot].as_slice().as_ptr() as *const c_void,
+                        m * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_step_tokens b2_verify)",
+                )?;
+            }
+        }
+        if !self.gpu_token_embd {
+            weights.token_embd_host.embed_tokens_into(
+                &packed_toks[..m],
+                &mut self.pinned_embd[hslot].as_mut_slice()[..m * self.embd],
+            );
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_embd_in.as_mut_ptr() as *mut c_void,
+                        self.pinned_embd[hslot].as_slice().as_ptr() as *const c_void,
+                        m * self.embd * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_embd_in b2_verify)",
+                )?;
+            }
+        }
+
+        if self.has_ple && !self.gpu_ple {
+            let ple_tbl = weights
+                .ple_table_host
+                .as_ref()
+                .ok_or_else(|| "Missing host PleTable in PLE_NVME mode".to_string())?;
+            let offsets = [0usize, l0];
+            for k in 0..2 {
+                let prev = self.ple_prev_tokens_pool[slot_ids[k]];
+                let lo = offsets[k] * self.ple_total_dim;
+                let hi = (offsets[k] + tokens[k].len()) * self.ple_total_dim;
+                ple_tbl.gather_sequence_into(
+                    &prev,
+                    tokens[k],
+                    &mut self.pinned_ple[hslot].as_mut_slice()[lo..hi],
+                );
+            }
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_ple_emb.as_mut_ptr() as *mut c_void,
+                        self.pinned_ple[hslot].as_slice().as_ptr() as *const c_void,
+                        m * self.ple_total_dim * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_ple_emb b2_verify)",
+                )?;
+            }
+        }
+
+        self.ev_h2d[hslot].record(stream)?;
+        self.h2d_recorded[hslot] = true;
+        self.h2d_slot ^= 1;
+
+        let segs = [
+            Qwen4PackedSegment {
+                slot_id: slot_ids[0],
+                offset: 0,
+                len: l0,
+                base_pos: base_pos[0],
+                bt_row: 0,
+            },
+            Qwen4PackedSegment {
+                slot_id: slot_ids[1],
+                offset: l0,
+                len: l1,
+                base_pos: base_pos[1],
+                bt_row: 1,
+            },
+        ];
+
+        let eff_capture = capture_draft && self.d_draft_feats.is_some() && self.draft_capture_count > 0;
+        self.launch_packed_paged_layers(
+            weights,
+            &segs,
+            m,
+            false, // update_state = false (rollback-safe!)
+            true,  // save_verify = true
+            eff_capture,
+            stream,
+        )?;
+
+        // Shared batched Output HC Mix + LM Head across all `m = l0 + l1` tokens!
+        let emit_q8 = weights.output_weight.dtype == GgmlType::Q8_0;
+        let out_q8 = launch_output_hc_mix(
+            &weights.output_hc,
+            self.d_res_hc.as_ptr(),
+            self.d_mixed.as_ptr() as *mut f32,
+            emit_q8,
+            self.d_x_q8_group.as_ptr() as *mut c_void,
+            self.d_hc_ws.as_ptr() as *mut c_void,
+            m as i32,
+            self.hc_count as i32,
+            self.embd as i32,
+            self.hc_low_rank as i32,
+            self.eps,
+            st,
+        )?;
+        let logits_ptr = if need_logits {
+            self.d_logits.as_ptr() as *mut f32
+        } else {
+            std::ptr::null_mut()
+        };
+        dispatch_lm_head(
+            &weights.output_weight,
+            self.d_mixed.as_ptr(),
+            out_q8,
+            self.d_x_q8_group.as_ptr() as *mut c_void,
+            logits_ptr,
+            self.d_argmax_ids.as_ptr() as *mut u32,
+            self.d_argmax_vals.as_ptr() as *mut f32,
+            self.d_lm_ws.as_ptr() as *mut c_void,
+            m as i32,
+            self.vocab as i32,
+            self.embd as i32,
+            st,
+        )?;
+
+        unsafe {
+            hip_check(
+                hipMemcpyAsync(
+                    self.pinned_argmax_id.as_mut_slice().as_mut_ptr() as *mut c_void,
+                    self.d_argmax_ids.as_ptr() as *const c_void,
+                    m * 4,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                    st,
+                ),
+                "d2h(b2_verify argmax_ids)",
+            )?;
+            if need_logits {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.pinned_logits.as_mut_slice().as_mut_ptr() as *mut c_void,
+                        self.d_logits.as_ptr() as *const c_void,
+                        m * self.vocab * 4,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                        st,
+                    ),
+                    "d2h(b2_verify logits)",
+                )?;
+            }
+        }
+        stream.sync()?;
+
+        let argmax = self.pinned_argmax_id.as_slice()[..m].to_vec();
+        let logits_opt = if need_logits {
+            Some(self.pinned_logits.as_slice()[..m * self.vocab].to_vec())
+        } else {
+            None
+        };
+        Ok((argmax, logits_opt))
+    }
+
+    /// Packs `K = 1..=MAX_BATCH_SEQS` prefilling sequences (`sum(len) <= prefill_cap`) into ONE
+    /// shared 40-layer MoE/GEMM/HC pass + ONE batched LM-head pass for all finishing segments!
+    /// Leaves per-segment DFlash2 features in `self.d_draft_feats [m_total, 5 * 2048]` whenever
+    /// any segment requests `draft_slot.is_some()` and capture is configured.
+    pub fn forward_prefill_packed_paged(
+        &mut self,
+        weights: &Qwen4Weights,
+        items: &[PackedPrefillItem<'_>],
+        stream: &HipStream,
+    ) -> Result<Vec<Option<PrefillOutput>>, String> {
+        let k = items.len();
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.is_paged_pool {
+            return Err("forward_prefill_packed_paged requires paged pool mode".to_string());
+        }
+        if k > MAX_BATCH_SEQS {
+            return Err(format!(
+                "forward_prefill_packed_paged: k={} exceeds max {}",
+                k, MAX_BATCH_SEQS
+            ));
+        }
+
+        let mut m_total = 0usize;
+        for (i, item) in items.iter().enumerate() {
+            if item.tokens.is_empty() {
+                return Err(format!("forward_prefill_packed_paged: seg {} empty", i));
+            }
+            if item.slot_id >= self.max_slots {
+                return Err(format!(
+                    "forward_prefill_packed_paged: seg {} slot_id {} >= max_slots {}",
+                    i, item.slot_id, self.max_slots
+                ));
+            }
+            let total_len = item.start_pos + item.tokens.len();
+            if total_len > self.ctx_size {
+                return Err(format!(
+                    "forward_prefill_packed_paged: seg {} end {} exceeds ctx_size {}",
+                    i, total_len, self.ctx_size
+                ));
+            }
+            if item.block_table.len() > self.max_pages_per_seq
+                || total_len > item.block_table.len() * KV_PAGE_SIZE
+            {
+                return Err(format!(
+                    "forward_prefill_packed_paged: seg {} end {} exceeds block table capacity {}",
+                    i,
+                    total_len,
+                    item.block_table.len() * KV_PAGE_SIZE
+                ));
+            }
+            m_total += item.tokens.len();
+        }
+        if m_total > self.prefill_cap {
+            return Err(format!(
+                "forward_prefill_packed_paged: m_total {} exceeds prefill_cap {}",
+                m_total, self.prefill_cap
+            ));
+        }
+
+        let prev_hslot = self.h2d_slot ^ 1;
+        if self.h2d_recorded[prev_hslot] {
+            self.ev_h2d[prev_hslot].sync()?;
+        }
+        let hslot = self.h2d_slot;
+        if self.h2d_recorded[hslot] {
+            self.ev_h2d[hslot].sync()?;
+        }
+        let st = stream.raw();
+
+        let mut packed_toks = Vec::with_capacity(m_total);
+        let mut segs = Vec::with_capacity(k);
+        let mut lm_seg_indices = Vec::with_capacity(k);
+        let mut any_capture = false;
+        let mut off = 0usize;
+
+        for (i, item) in items.iter().enumerate() {
+            let row = &mut self.pinned_batch_block_tables.as_mut_slice()
+                [i * self.max_pages_per_seq..(i + 1) * self.max_pages_per_seq];
+            for (j, &p) in item.block_table.iter().enumerate() {
+                row[j] = p as i32;
+            }
+            packed_toks.extend_from_slice(item.tokens);
+            segs.push(Qwen4PackedSegment {
+                slot_id: item.slot_id,
+                offset: off,
+                len: item.tokens.len(),
+                base_pos: item.start_pos,
+                bt_row: i,
+            });
+            if item.want_logits {
+                lm_seg_indices.push(i);
+            }
+            if item.draft_slot.is_some() {
+                any_capture = true;
+            }
+            off += item.tokens.len();
+        }
+
+        self.pinned_tokens[hslot].as_mut_slice()[..m_total].copy_from_slice(&packed_toks);
+        unsafe {
+            hip_check(
+                hipMemcpyAsync(
+                    self.d_batch_block_tables.as_mut_ptr() as *mut c_void,
+                    self.pinned_batch_block_tables.as_slice().as_ptr() as *const c_void,
+                    k * self.max_pages_per_seq * 4,
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    st,
+                ),
+                "h2d(d_batch_block_tables packed_prefill)",
+            )?;
+        }
+
+        if self.gpu_token_embd || self.gpu_ple {
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_step_tokens.as_mut_ptr() as *mut c_void,
+                        self.pinned_tokens[hslot].as_slice().as_ptr() as *const c_void,
+                        m_total * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_step_tokens packed_prefill)",
+                )?;
+            }
+        }
+        if !self.gpu_token_embd {
+            weights.token_embd_host.embed_tokens_into(
+                &packed_toks,
+                &mut self.pinned_embd[hslot].as_mut_slice()[..m_total * self.embd],
+            );
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_embd_in.as_mut_ptr() as *mut c_void,
+                        self.pinned_embd[hslot].as_slice().as_ptr() as *const c_void,
+                        m_total * self.embd * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_embd_in packed_prefill)",
+                )?;
+            }
+        }
+
+        if self.has_ple && !self.gpu_ple {
+            let ple_tbl = weights
+                .ple_table_host
+                .as_ref()
+                .ok_or_else(|| "Missing host PleTable in PLE_NVME mode".to_string())?;
+            for (item, seg) in items.iter().zip(segs.iter()) {
+                let prev = self.ple_prev_tokens_pool[item.slot_id];
+                let lo = seg.offset * self.ple_total_dim;
+                let hi = (seg.offset + seg.len) * self.ple_total_dim;
+                ple_tbl.gather_sequence_into(
+                    &prev,
+                    item.tokens,
+                    &mut self.pinned_ple[hslot].as_mut_slice()[lo..hi],
+                );
+                advance_host_ple_hist(&mut self.ple_prev_tokens_pool[item.slot_id], item.tokens);
+            }
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.d_ple_emb.as_mut_ptr() as *mut c_void,
+                        self.pinned_ple[hslot].as_slice().as_ptr() as *const c_void,
+                        m_total * self.ple_total_dim * 4,
+                        HIP_MEMCPY_HOST_TO_DEVICE,
+                        st,
+                    ),
+                    "h2d(d_ple_emb packed_prefill)",
+                )?;
+            }
+        }
+
+        self.ev_h2d[hslot].record(stream)?;
+        self.h2d_recorded[hslot] = true;
+        self.h2d_slot ^= 1;
+
+        let eff_capture = any_capture && self.d_draft_feats.is_some() && self.draft_capture_count > 0;
+        self.launch_packed_paged_layers(
+            weights,
+            &segs,
+            m_total,
+            true,  // update_state = true
+            false, // save_verify = false
+            eff_capture,
+            stream,
+        )?;
+
+        let mut results: Vec<Option<PrefillOutput>> = (0..k).map(|_| None).collect();
+        if !lm_seg_indices.is_empty() {
+            let k_lm = lm_seg_indices.len();
+            let emit_q8 = weights.output_weight.dtype == GgmlType::Q8_0;
+            let q8_row_bytes = unsafe { qwen4m_q8_group_row_bytes(self.embd as i32) };
+
+            // Collapse each finishing segment's final token directly into contiguous rows `0..k_lm`
+            // so ONE single LM-head weight pass serves ALL finishing subagents!
+            for (lm_idx, &seg_idx) in lm_seg_indices.iter().enumerate() {
+                let last_row = segs[seg_idx].offset + segs[seg_idx].len - 1;
+                let last_hc_ptr = unsafe { self.d_res_hc.as_ptr().add(last_row * self.hc_dim) };
+                let mixed_dst =
+                    unsafe { (self.d_mixed.as_ptr() as *mut f32).add(lm_idx * self.embd) };
+                let q8_dst = unsafe {
+                    (self.d_x_q8_group.as_ptr() as *mut u8).add(lm_idx * q8_row_bytes)
+                        as *mut c_void
+                };
+                let _ = launch_output_hc_mix(
+                    &weights.output_hc,
+                    last_hc_ptr,
+                    mixed_dst,
+                    emit_q8,
+                    q8_dst,
+                    self.d_hc_ws.as_ptr() as *mut c_void,
+                    1,
+                    self.hc_count as i32,
+                    self.embd as i32,
+                    self.hc_low_rank as i32,
+                    self.eps,
+                    st,
+                )?;
+            }
+
+            let all_fast_greedy = lm_seg_indices.iter().all(|&i| items[i].fast_gpu_greedy);
+            let out_q8 = if emit_q8 {
+                Some(self.d_x_q8_group.as_ptr() as *const c_void)
+            } else {
+                None
+            };
+            let logits_ptr = if all_fast_greedy {
+                std::ptr::null_mut()
+            } else {
+                self.d_logits.as_ptr() as *mut f32
+            };
+            dispatch_lm_head(
+                &weights.output_weight,
+                self.d_mixed.as_ptr(),
+                out_q8,
+                self.d_x_q8_group.as_ptr() as *mut c_void,
+                logits_ptr,
+                self.d_argmax_ids.as_ptr() as *mut u32,
+                self.d_argmax_vals.as_ptr() as *mut f32,
+                self.d_lm_ws.as_ptr() as *mut c_void,
+                k_lm as i32,
+                self.vocab as i32,
+                self.embd as i32,
+                st,
+            )?;
+
+            unsafe {
+                hip_check(
+                    hipMemcpyAsync(
+                        self.pinned_argmax_id.as_mut_slice().as_mut_ptr() as *mut c_void,
+                        self.d_argmax_ids.as_ptr() as *const c_void,
+                        k_lm * 4,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                        st,
+                    ),
+                    "d2h(packed_prefill argmax)",
+                )?;
+                if !all_fast_greedy {
+                    hip_check(
+                        hipMemcpyAsync(
+                            self.pinned_logits.as_mut_slice().as_mut_ptr() as *mut c_void,
+                            self.d_logits.as_ptr() as *const c_void,
+                            k_lm * self.vocab * 4,
+                            HIP_MEMCPY_DEVICE_TO_HOST,
+                            st,
+                        ),
+                        "d2h(packed_prefill logits)",
+                    )?;
+                }
+            }
+            stream.sync()?;
+
+            for (lm_idx, &seg_idx) in lm_seg_indices.iter().enumerate() {
+                if items[seg_idx].fast_gpu_greedy {
+                    results[seg_idx] = Some(PrefillOutput::GreedyToken(
+                        self.pinned_argmax_id.as_slice()[lm_idx],
+                    ));
+                } else {
+                    let lo = lm_idx * self.vocab;
+                    let hi = lo + self.vocab;
+                    results[seg_idx] = Some(PrefillOutput::FullLogits(
+                        self.pinned_logits.as_slice()[lo..hi].to_vec(),
+                    ));
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
     /// Evaluates FP64 log-likelihood (`sum_nll`, `sum_nll_sq`, `count`) over a prefill chunk for `--ppl`!
     pub fn forward_prefill_eval_nll(
         &mut self,
@@ -7306,6 +8873,16 @@ impl Qwen4TargetExecutor {
         stream.sync()?;
         Ok(self.pinned_logits.as_slice()[..count].to_vec())
     }
+}
+
+#[cfg(abyss_rocm)]
+#[derive(Debug, Clone, Copy)]
+struct Qwen4PackedSegment {
+    slot_id: usize,
+    offset: usize,
+    len: usize,
+    base_pos: usize,
+    bt_row: usize,
 }
 
 #[cfg(abyss_rocm)]
